@@ -23,9 +23,7 @@ APACHE_PATTERN = re.compile(
 LINUX_PATTERN = re.compile(
     r"^(?P<timestamp>[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+"
     r"(?P<host>\S+)\s+"
-    r"(?P<process>[^\[:\s]+)(?:\[(?P<pid>\d+)\])?:\s*"
-    r"(?:(?=.*?\brhost=(?P<ip>\S+)))?"
-    r"(?:(?=.*?\buser=(?P<username>\S+)))?"
+    r"(?P<process>[^\s:\[]+)(?:\[(?P<pid>\d+)\])?:\s+"
     r"(?P<message>.*)$"
 )
 
@@ -90,17 +88,47 @@ def parse_linux(line) -> dict:
     if not match:
         return None
 
+    message = match.group("message")
+    message_lower = message.lower()
+
+    if "authentication failure" in message_lower or "failed password" in message_lower:
+        event = "authentication_failure"
+    elif "accepted password" in message_lower or "accepted publickey" in message_lower:
+        event = "authentication_success"
+    elif "session opened" in message_lower:
+        event = "session_opened"
+    elif "session closed" in message_lower:
+        event = "session_closed"
+    else:
+        event = None
+
+    user_match = re.search(r"\b(?:user|ruser)=([^\s]+)", message)
+    if not user_match and "failed password" in message_lower:
+        user_match = re.search(
+            r"Failed password for (?:invalid user )?(\S+)",
+            message,
+            re.IGNORECASE,
+        )
+
+    ip_match = re.search(r"\brhost=([^\s]+)", message)
+    if not ip_match:
+        ip_match = re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", message)
+
+    timestamp = datetime.strptime(
+        f"2026 {match.group('timestamp')}",
+        "%Y %b %d %H:%M:%S",
+    )
+
     return {
         "service": "linux",
-        "timestamp": match.group("timestamp"),
+        "timestamp": timestamp,
         "level": None,
-        "event": "authentication_failure"
-        if "authentication failure" in match.group("message")
-        else None,
-        "username": match.group("username"),
-        "ip": match.group("ip"),
+        "event": event,
+        "username": user_match.group(1) if user_match else None,
+        "ip": ip_match.group(1) if ip_match and ip_match.lastindex else
+            ip_match.group(0) if ip_match else None,
         "port": None,
-        "message": match.group("message"),
+        "message": message,
     }
 
 def parse_hdfs(line) -> dict: 
@@ -137,7 +165,8 @@ def parser(log_type:str ,line):
     return None
 
 
-#test code.
+# Test code for parser.py
+"""
 if __name__ == "__main__":
     # Test the parser with sample log lines
     result1 = parser("ssh", "Jan 12 14:23:45 server sshd[12345]: Failed password for invalid user admin from 192.168.1.100 port 22 ssh2")
@@ -151,3 +180,5 @@ if __name__ == "__main__":
     print(result4)
 
     quit()
+
+"""

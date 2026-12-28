@@ -28,6 +28,7 @@ def analyze(log):
     failed_events = [
         "failed_login",
         "authentication_failure",
+        "authentication failure",
         "failed_authentication",
         "login_failed"
     ]
@@ -70,7 +71,7 @@ def report():
 
     print("\n========== BRUTE FORCE RAPORU ==========")
 
-    print(f"Şüpheli IP sayısı: {len(set(ip for _, ip in flagged_ips))}")
+    print(f"Supheli IP sayisi: {len(set(ip for _, ip in flagged_ips))}")
 
     for service, ip in flagged_ips:
 
