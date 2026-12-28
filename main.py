@@ -18,6 +18,9 @@ for log_type, filename in log_files.items():
 
             if parsed_log:
                 analyze(parsed_log)
+                print(log_type, parsed_log)
+            else:
+                print(log_type, "Log ayrıştırılamadı")
                
 
 report()
