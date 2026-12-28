@@ -1,47 +1,52 @@
-
 from collections import defaultdict
 from datetime import timedelta, datetime
 
-# IP ve servis bazında deneme kayıtları
+# Servis + IP bazında denemeleri tutar
 attempts = defaultdict(list)
 
-# Daha önce alarm üretilen IP'ler
+# Daha önce alarm verilen IP'ler
 flagged_ips = set()
 
-# Toplam başarısız giriş sayıları
+# Toplam başarısız denemeler
 total_counts = defaultdict(int)
 
 THRESHOLD = 5
 TIME_WINDOW = timedelta(seconds=60)
 
 
-# Brute force kontrolü
 def analyze(log):
 
     service = log.get("service")
     ip = log.get("ip")
     event = log.get("event")
-    timestamp = log.get("timestamp")
 
-    # Gerekli bilgiler kontrol edilir
-    if not ip or not event or not timestamp:
+    # IP veya event yoksa işlem yapma
+    if not ip or not event:
         return
 
-    # Tarih kontrolü
+    # Başarısız giriş kontrolü
+    failed_events = [
+        "failed_login",
+        "authentication_failure",
+        "authentication failure",
+        "failed_authentication",
+        "login_failed"
+    ]
+
+    if event not in failed_events:
+        return
+
+    timestamp = log.get("timestamp")
+
     if not isinstance(timestamp, datetime):
         return
 
-    # Başarısız giriş değilse işlem yapma
-    if event != "failed_login":
-        return
-
-    # IP ve servise özel kayıt
     key = (service, ip)
 
     total_counts[key] += 1
     attempts[key].append(timestamp)
 
-    # 60 saniyeden eski kayıtları temizle
+    # Son 60 saniyeyi tut
     attempts[key] = [
         t for t in attempts[key]
         if timedelta(0) <= timestamp - t <= TIME_WINDOW
@@ -55,35 +60,25 @@ def analyze(log):
             flagged_ips.add(key)
 
             print(
-                f"\n[BRUTE FORCE DETECTED]"
-                f"\nService: {service}"
-                f"\nIP: {ip}"
-                f"\nAttempts: {len(attempts[key])}"
-                f"\nTime: {timestamp}"
+                f"[ALARM] BRUTE FORCE | "
+                f"Service: {service} | "
+                f"IP: {ip} | "
+                f"Attempts: {len(attempts[key])}"
             )
 
 
-# Özet rapor
 def report():
 
-    print("\n========== BRUTE FORCE REPORT ==========")
+    print("\n========== BRUTE FORCE RAPORU ==========")
 
-    print(f"Detected services: {len(flagged_ips)}")
+    print(f"Supheli IP sayisi: {len(set(ip for _, ip in flagged_ips))}")
 
-    unique_ips = set(ip for service, ip in flagged_ips)
-
-    print(f"Unique suspicious IPs: {len(unique_ips)}")
-
-    print("\nSuspicious IP list:")
-
-    for service, ip in sorted(flagged_ips):
-
-        key = (service, ip)
+    for service, ip in flagged_ips:
 
         print(
-            f"Service: {service:<8} | "
-            f"IP: {ip:<16} | "
-            f"Total failed attempts: {total_counts[key]}"
+            f"Service: {service} | "
+            f"IP: {ip} | "
+            f"Total Attempts: {total_counts[(service, ip)]}"
         )
 
     print("========================================")
