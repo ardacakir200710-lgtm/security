@@ -46,14 +46,11 @@ HDFS_PATTERN = re.compile(
 def parse_ssh(line) -> dict:
     # OpenSSH Regex
     
-    match = OPENSSH_PATTERN.search(line)
+    match = SSH_PATTERN.search(line)
     if not match:
         return None
 
-    time_str = match.group(1)
-    username = match.group(2)
-    ip = match.group(3)
-    port = match.group(4)
+    time_str = match.group("timestamp")
     log_time = datetime.strptime(f"2026 {time_str}", "%Y %b %d %H:%M:%S")
 
     return {
@@ -86,7 +83,7 @@ def parse_apache(line) -> dict:
     }
 
 
-def parse_linux(line)-> dict:
+def parse_linux(line) -> dict:
     # Linux Regex
 
     match = LINUX_PATTERN.search(line)
@@ -97,11 +94,13 @@ def parse_linux(line)-> dict:
         "service": "linux",
         "timestamp": match.group("timestamp"),
         "level": None,
-        "event": event,
-        "username": user_match.group(1) if user_match else None,
-        "ip": rhost_match.group(1) if rhost_match else None,
+        "event": "authentication_failure"
+        if "authentication failure" in match.group("message")
+        else None,
+        "username": match.group("username"),
+        "ip": match.group("ip"),
         "port": None,
-        "message": msg,
+        "message": match.group("message"),
     }
 
 def parse_hdfs(line) -> dict: 
@@ -117,9 +116,9 @@ def parse_hdfs(line) -> dict:
         "level": match.group("level"),
         "event": None,
         "username": None,
-        "ip": ip_match.group("ip") if ip_match else None,
-        "port": ip_match.group("port") if ip_match else None,
-        "message": msg,
+        "ip": match.group("ip"),
+        "port": match.group("port"),
+        "message": match.group("message"),
     }
 
 def parser(log_type:str ,line):
@@ -138,4 +137,17 @@ def parser(log_type:str ,line):
     return None
 
 
+#test code.
+if __name__ == "__main__":
+    # Test the parser with sample log lines
+    result1 = parser("ssh", "Jan 12 14:23:45 server sshd[12345]: Failed password for invalid user admin from 192.168.1.100 port 22 ssh2")
+    result2 = parser("apache", "[Sun Dec 04 04:53:16 2005] [error] mod_jk child workerEnv in error state 7")
+    result3 = parser("linux", "Jun 28 20:58:53 combo sshd(pam_unix)[12677]: authentication failure; logname= uid=0 euid=0 tty=NODEVssh ruser= rhost=62-192-102-94.dsl.easynet.nl  user=root")
+    result4 = parser("hdfs", "081109 213028 2206 INFO dfs.DataNode$PacketResponder: Received block blk_3777400576053320362 of size 67108864 from /10.251.31.5")
 
+    print(result1)
+    print(result2)
+    print(result3)
+    print(result4)
+
+    quit()
