@@ -1,42 +1,83 @@
-import re
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import timedelta, datetime
 
-# Tarih, kullanıcı adı, IP ve port yakalayan Regex
-pattern = re.compile(
-    r"^(\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}).*Failed password for (?:invalid user )?(\S+) from (\d+\.\d+\.\d+\.\d+) port (\d+)"
-)
+# Servis + IP bazında denemeleri tutar
+attempts = defaultdict(list)
 
-attempts = defaultdict(list)       # IP -> [son 60 sn içindeki zaman damgaları]
-total_counts = defaultdict(int)    # IP -> dosyadaki toplam başarısız deneme sayısı
-flagged_ips = set()                # Zaten alarm üretilmiş IP'ler (tekilleştirme için)
+# Daha önce alarm verilen IP'ler
+flagged_ips = set()
+
+# Toplam başarısız denemeler
+total_counts = defaultdict(int)
 
 THRESHOLD = 5
 TIME_WINDOW = timedelta(seconds=60)
 
-with open("OpenSSH_2k.log", "r") as file:
-    for line in file:
-        match = pattern.search(line)
-        if not match:
-            continue
 
-        time_str = match.group(1)
-        ip = match.group(3)
-        log_time = datetime.strptime(f"2026 {time_str}", "%Y %b %d %H:%M:%S")
+def analyze(log):
 
-        total_counts[ip] += 1
-        attempts[ip].append(log_time)
+    service = log.get("service")
+    ip = log.get("ip")
+    event = log.get("event")
 
-        # 60 saniyeden eski kayıtları temizle
-        attempts[ip] = [t for t in attempts[ip] if log_time - t <= TIME_WINDOW]
+    # IP veya event yoksa işlem yapma
+    if not ip or not event:
+        return
 
-        # Eşik aşıldıysa VE bu IP daha önce flaglenmediyse alarm üret
-        if len(attempts[ip]) >= THRESHOLD and ip not in flagged_ips:
-            flagged_ips.add(ip)
-            print(f"[ALARM] {log_time} | IP: {ip} -> 60 sn içinde {len(attempts[ip])} deneme (İlk tespit)")
+    # Başarısız giriş kontrolü
+    failed_events = [
+        "failed_login",
+        "authentication_failure",
+        "failed_authentication",
+        "login_failed"
+    ]
 
-# Özet Rapor
-print("\n=== ÖZET RAPOR ===")
-print(f"Tespit edilen benzersiz şüpheli IP sayısı: {len(flagged_ips)}")
-for ip in sorted(flagged_ips, key=lambda x: total_counts[x], reverse=True):
-    print(f"  • {ip:<16} | Toplam başarısız deneme: {total_counts[ip]}")
+    if event not in failed_events:
+        return
+
+    timestamp = log.get("timestamp")
+
+    if not isinstance(timestamp, datetime):
+        return
+
+    key = (service, ip)
+
+    total_counts[key] += 1
+    attempts[key].append(timestamp)
+
+    # Son 60 saniyeyi tut
+    attempts[key] = [
+        t for t in attempts[key]
+        if timedelta(0) <= timestamp - t <= TIME_WINDOW
+    ]
+
+    # Brute force kontrolü
+    if len(attempts[key]) >= THRESHOLD:
+
+        if key not in flagged_ips:
+
+            flagged_ips.add(key)
+
+            print(
+                f"[ALARM] BRUTE FORCE | "
+                f"Service: {service} | "
+                f"IP: {ip} | "
+                f"Attempts: {len(attempts[key])}"
+            )
+
+
+def report():
+
+    print("\n========== BRUTE FORCE RAPORU ==========")
+
+    print(f"Şüpheli IP sayısı: {len(set(ip for _, ip in flagged_ips))}")
+
+    for service, ip in flagged_ips:
+
+        print(
+            f"Service: {service} | "
+            f"IP: {ip} | "
+            f"Total Attempts: {total_counts[(service, ip)]}"
+        )
+
+    print("========================================")
