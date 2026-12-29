@@ -1,5 +1,6 @@
 import re
 from datetime import datetime
+from ipaddress import ip_address
 
 
 SSH_PATTERN = re.compile(
@@ -31,6 +32,32 @@ WINDOWS_PATTERN = re.compile(
     r"(?P<message>.*)$"
 )
 
+IP_PATTERN = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def _valid_ip(value):
+    if not value:
+        return None
+    try:
+        return str(ip_address(value))
+    except ValueError:
+        return None
+
+
+def _base_log(service, timestamp, level, event, message, **extra):
+    result = {
+        "service": service,
+        "timestamp": timestamp,
+        "level": str(level or "UNKNOWN").upper(),
+        "event": event,
+        "username": extra.pop("username", None),
+        "ip": _valid_ip(extra.pop("ip", None)),
+        "port": extra.pop("port", None),
+        "message": message.strip(),
+    }
+    result.update(extra)
+    return result
+
 
 def parse_ssh(line):
     timestamp_match = SSH_TIMESTAMP_PATTERN.search(line)
@@ -61,7 +88,7 @@ def parse_ssh(line):
     else:
         event, level = "ssh_event", "INFO"
         ip, port, username = ip_match.group(1) if ip_match else None, port_match.group("port") if port_match else None, username_match.group("username") if username_match else None
-    return {"service": "ssh", "timestamp": log_time, "level": level, "event": event, "username": username, "ip": ip, "port": port, "message": message}
+    return _base_log("ssh", log_time, level, event, message, username=username, ip=ip, port=port)
 
 
 def parse_apache(line):
@@ -89,9 +116,9 @@ def parse_apache(line):
         event = "server_error"
     else:
         event = "notice"
-    ip_match = re.search(r"\[client\s+(\d{1,3}(?:\.\d{1,3}){3})\]", message)
+    ip_match = re.search(r"\[client\s+(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\]", message)
     timestamp = datetime.strptime(match.group("timestamp"), "%a %b %d %H:%M:%S %Y")
-    return {"service": "apache", "timestamp": timestamp, "level": level, "event": event, "username": None, "ip": ip_match.group(1) if ip_match else None, "port": None, "message": message}
+    return _base_log("apache", timestamp, level, event, message, ip=ip_match.group(1) if ip_match else None)
 
 
 def parse_linux(line):
@@ -128,7 +155,15 @@ def parse_linux(line):
         ip_match = re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", message)
     timestamp = datetime.strptime(f"2026 {match.group('timestamp')}", "%Y %b %d %H:%M:%S")
     ip = ip_match.group(1) if ip_match and ip_match.lastindex else ip_match.group(0) if ip_match else None
-    return {"service": "linux", "timestamp": timestamp, "level": "WARNING" if event == "authentication_failure" else "INFO", "event": event, "username": user_match.group(1) if user_match else None, "ip": ip, "port": None, "message": message}
+    return _base_log(
+        "linux",
+        timestamp,
+        "WARNING" if event == "authentication_failure" else "INFO",
+        event,
+        message,
+        username=user_match.group(1) if user_match else None,
+        ip=ip,
+    )
 
 
 def parse_hdfs(line):
@@ -140,16 +175,26 @@ def parse_hdfs(line):
     message_lower = message.lower()
     if "got exception" in message_lower or level in ("ERROR", "FATAL"):
         event = "hdfs_exception"
-    elif "deleting block" in message_lower:
+    elif "deleting block" in message_lower or "to delete" in message_lower:
         event = "block_deleted"
     elif "receiving block" in message_lower:
         event = "block_receiving"
+    elif "received block" in message_lower:
+        event = "block_received"
+    elif "served block" in message_lower:
+        event = "block_served"
+    elif "verification succeeded" in message_lower:
+        event = "block_verified"
+    elif "terminating" in message_lower:
+        event = "packet_responder_terminating"
+    elif "replicate" in message_lower or "transfer block" in message_lower:
+        event = "block_transfer"
     else:
         event = "hdfs_event"
     ip = match.group("ip")
     port = match.group("port")
     timestamp = datetime.strptime(f"{match.group('date')} {match.group('time')}", "%y%m%d %H%M%S")
-    return {"service": "hdfs", "timestamp": timestamp, "level": level, "event": event, "username": None, "ip": ip, "port": port, "message": message}
+    return _base_log("hdfs", timestamp, level, event, message, ip=ip, port=port)
 
 
 def parse_windows(line):
@@ -162,20 +207,18 @@ def parse_windows(line):
     level = match.group("level").upper()
     component = match.group("component")
 
-    if "failed" in message_lower or "failure" in message_lower:
+    if "audit failure" in message_lower:
+        event = "windows_audit_failure"
+    elif "audit success" in message_lower:
+        event = "windows_audit_success"
+    elif "access denied" in message_lower or "permission denied" in message_lower:
+        event = "windows_access_denied"
+    elif "failed" in message_lower or "failure" in message_lower:
         event = "windows_failure"
     elif "error" in message_lower or level in {"ERROR", "CRITICAL"}:
         event = "windows_error"
     elif "warning" in message_lower or level == "WARNING":
         event = "windows_warning"
-    elif "failed to" in message_lower or "cannot" in message_lower or "cannot" in message_lower:
-        event = "windows_operation_failed"
-    elif "permission denied" in message_lower or "access denied" in message_lower:
-        event = "windows_access_denied"
-    elif "audit success" in message_lower:
-        event = "windows_audit_success"
-    elif "audit failure" in message_lower:
-        event = "windows_audit_failure"
     elif level == "INFO":
         event = "windows_info"
     else:
@@ -186,17 +229,16 @@ def parse_windows(line):
         "%Y-%m-%d %H:%M:%S",
     )
 
-    return {
-        "service": "windows",
-        "timestamp": timestamp,
-        "level": level,
-        "event": event,
-        "username": None,
-        "ip": None,
-        "port": None,
-        "component": component,
-        "message": message,
-    }
+    ip_match = IP_PATTERN.search(message)
+    return _base_log(
+        "windows",
+        timestamp,
+        level,
+        event,
+        message,
+        ip=_valid_ip(ip_match.group(0)) if ip_match else None,
+        component=component,
+    )
 
 
 def parser(log_type, line):

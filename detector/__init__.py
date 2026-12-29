@@ -12,6 +12,7 @@ event_counts = rules.event_counts
 level_counts = rules.level_counts
 flagged_ips = rules.flagged_ips
 forbidden_ips = rules.forbidden_ips
+alarm_records = rules.alarm_records
 
 __all__ = [
     "ALERT_EVENTS",

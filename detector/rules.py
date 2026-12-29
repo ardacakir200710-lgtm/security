@@ -11,6 +11,7 @@ level_counts = defaultdict(int)
 event_counts = defaultdict(int)
 forbidden_counts = defaultdict(int)
 forbidden_ips = set()
+alarm_records = []
 
 THRESHOLD = 5
 TIME_WINDOW = timedelta(seconds=60)
@@ -48,6 +49,7 @@ def reset_analysis_state():
     event_counts.clear()
     forbidden_counts.clear()
     forbidden_ips.clear()
+    alarm_records.clear()
 
 
 def _normalize_ip(ip):
@@ -91,11 +93,14 @@ def detect_brute_force(service, ip, event, timestamp):
     if len(window_attempts) < THRESHOLD or key in flagged_ips:
         return False
     flagged_ips.add(key)
-    print(
-        f"[ALARM][BRUTE_FORCE] service={key[0]} ip={key[1]} "
-        f"attempts={len(window_attempts)} window={TIME_WINDOW.seconds}s "
-        f"time={normalized_timestamp.isoformat(sep=' ')}"
-    )
+    alarm_records.append({
+        "type": "BRUTE_FORCE",
+        "severity": "critical",
+        "service": key[0],
+        "ip": key[1],
+        "attempts": len(window_attempts),
+        "timestamp": normalized_timestamp.isoformat(sep=" "),
+    })
     return True
 
 
@@ -106,10 +111,14 @@ def detect_forbidden_access(service, ip, event, timestamp, message):
     forbidden_counts[key] += 1
     if key not in forbidden_ips:
         forbidden_ips.add(key)
-        print(
-            f"[ALARM][FORBIDDEN_ACCESS] service={service} ip={ip} "
-            f"time={timestamp.isoformat(sep=' ')} message={message}"
-        )
+        alarm_records.append({
+            "type": "FORBIDDEN_ACCESS",
+            "severity": "high",
+            "service": service,
+            "ip": ip,
+            "timestamp": timestamp.isoformat(sep=" "),
+            "message": message,
+        })
 
 
 def analyze(log):
@@ -132,3 +141,11 @@ def analyze(log):
     event_counts[(service, event_normalized)] += 1
     detect_brute_force(service, ip, event_normalized, timestamp)
     detect_forbidden_access(service, ip, event_normalized, timestamp, message)
+
+
+def analyze_many(logs):
+    results = []
+    for log in logs:
+        if analyze(log) is not None:
+            results.append(log)
+    return results
