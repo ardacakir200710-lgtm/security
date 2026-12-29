@@ -7,14 +7,16 @@ from queue import Empty, Queue
 from threading import Lock
 
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 import detector
-from config import BANS_FILE, LOG_FILES, TEMPLATE_DIR
+from config import BANS_FILE, LOG_FILES, STATIC_DIR
 from ml import LogAnomalyModel
 from parser import parser
 
 app = FastAPI(title="Sentinel Security Operations")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 analysis_lock = Lock()
 event_queue = Queue()
 latest_results = {}
@@ -124,7 +126,7 @@ def run_all_sources():
         model = LogAnomalyModel()
         try:
             model.load()
-        except FileNotFoundError:
+        except (FileNotFoundError, ValueError):
             model.train(LOG_FILES)
         latest_results.clear()
         event_queue.put(event_payload("analysis_start"))
@@ -188,6 +190,6 @@ async def event_stream():
     return StreamingResponse(stream(), media_type="text/event-stream")
 
 
-@app.get("/", response_class=HTMLResponse)
+@app.get("/")
 async def dashboard():
-    return HTMLResponse((TEMPLATE_DIR / "dashboard.html").read_text(encoding="utf-8"))
+    return FileResponse(STATIC_DIR / "index.html")

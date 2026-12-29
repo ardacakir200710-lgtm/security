@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Sentinel SOC güvenlik operasyon paneli">
+  <title>Sentinel SOC | Güvenlik Operasyon Merkezi</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="/">
+        <span class="brand-mark">S</span>
+        <span>Sentinel SOC<small>Security Operations</small></span>
+      </a>
+      <nav aria-label="Ana menü">
+        <p class="nav-label">Monitoring</p>
+        <button class="nav-item active" data-scroll="overview">◫ <span>Genel Bakış</span></button>
+        <button class="nav-item" data-scroll="events">⌁ <span>Şüpheli Davranışlar</span></button>
+        <button class="nav-item" data-scroll="bans">⊘ <span>IP Ban Yönetimi</span></button>
+        <p class="nav-label">System</p>
+        <a class="nav-item" href="/docs">↗ <span>API Dokümantasyonu</span></a>
+      </nav>
+    </aside>
+
+    <main id="overview">
+      <header class="page-header">
+        <div>
+          <p class="breadcrumb">Sentinel SOC / Genel Bakış</p>
+          <h1>Güvenlik Operasyon Merkezi</h1>
+          <p class="page-description">Beş log kaynağı için gerçek zamanlı tehdit görünürlüğü</p>
+        </div>
+        <div class="actions">
+          <button class="button button-secondary" id="refreshBans">Banları Yenile</button>
+          <button class="button button-primary" id="runAnalysis">
+            <span class="button-label">Analizi Başlat</span>
+          </button>
+        </div>
+      </header>
+
+      <section class="metrics" aria-label="Özet göstergeler">
+        <article class="metric"><span>Kaynak</span><strong>5</strong></article>
+        <article class="metric"><span>Ayrıştırılan</span><strong id="metricParsed">0</strong></article>
+        <article class="metric"><span>Şüpheli</span><strong id="metricSuspicious">0</strong></article>
+        <article class="metric"><span>ML Anomali</span><strong id="metricAnomalies">0</strong></article>
+        <article class="metric"><span>Aktif Ban</span><strong id="metricBans">0</strong></article>
+      </section>
+
+      <section class="dashboard-grid">
+        <article class="panel">
+          <header class="panel-header">
+            <div><h2>Log Kaynakları</h2><p>Kaynak bazlı canlı analiz durumu</p></div>
+            <span class="badge" id="analysisStatus">BEKLİYOR</span>
+          </header>
+          <div class="source-grid" id="sourceCards"></div>
+        </article>
+
+        <article class="panel" id="bans">
+          <header class="panel-header">
+            <div><h2>IP Ban Yönetimi</h2><p>Kalıcı uygulama banları</p></div>
+            <span class="badge">AKTİF</span>
+          </header>
+          <div class="ban-list" id="banList"></div>
+        </article>
+      </section>
+
+      <article class="panel events-panel" id="events">
+        <header class="panel-header">
+          <div><h2>Şüpheli Davranışlar</h2><p>Detay görmek için satır seçin</p></div>
+          <span class="badge" id="eventCount">0 OLAY</span>
+        </header>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Zaman</th><th>Kaynak</th><th>Event</th><th>IP</th><th>Kullanıcı</th><th>Port</th></tr></thead>
+            <tbody id="eventRows"></tbody>
+          </table>
+        </div>
+      </article>
+    </main>
+  </div>
+
+  <div class="drawer-backdrop" id="drawerBackdrop" aria-hidden="true">
+    <section class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+      <header>
+        <button class="icon-button" id="closeDrawer" aria-label="Detayı kapat">×</button>
+        <h2 id="drawerTitle"></h2>
+        <p id="drawerSubtitle"></p>
+      </header>
+      <div id="drawerBody"></div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

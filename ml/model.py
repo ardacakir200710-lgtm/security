@@ -12,6 +12,8 @@ from parser import parser
 
 
 class LogAnomalyModel:
+    MODEL_VERSION = 2
+
     def __init__(self, model_path=None):
         self.model_path = Path(model_path or MODEL_DIR / "log_anomaly.joblib")
         self.vectorizer = None
@@ -28,15 +30,20 @@ class LogAnomalyModel:
         digit_count = sum(ch.isdigit() for ch in message)
         special_count = sum(not ch.isalnum() and not ch.isspace() for ch in message)
         length = len(message)
+        component = str(log.get("component", "") or "unknown").lower()
+        timestamp_hour = float(timestamp.hour if timestamp is not None else 0)
+        weekday = float(timestamp.weekday() if timestamp is not None else 0)
         return {
             "message": message,
             "event": str(log.get("event", "") or "unknown").lower(),
             "level": str(log.get("level", "") or "unknown").upper(),
             "service": str(log.get("service", "") or "unknown").lower(),
+            "component": component,
             "message_length": float(length),
             "digit_ratio": digit_count / length if length else 0.0,
             "special_ratio": special_count / length if length else 0.0,
-            "hour": float(timestamp.hour if timestamp is not None else 0),
+            "hour": timestamp_hour,
+            "weekday": weekday,
             "has_ip": 1.0 if log.get("ip") else 0.0,
         }
 
@@ -58,7 +65,13 @@ class LogAnomalyModel:
         self.vectorizer = TfidfVectorizer(max_features=1000, ngram_range=(1, 2))
         self.encoder = OneHotEncoder(handle_unknown="ignore")
         self.scaler = StandardScaler()
-        self.model = IsolationForest(n_estimators=150, contamination="auto", random_state=42, n_jobs=-1)
+        self.model = IsolationForest(
+            n_estimators=250,
+            contamination="auto",
+            max_samples="auto",
+            random_state=42,
+            n_jobs=-1,
+        )
         matrix = self._transform(records)
         self.model.fit(matrix)
         self.anomaly_threshold = float(numpy.quantile(self.model.decision_function(matrix), 0.05))
@@ -70,9 +83,24 @@ class LogAnomalyModel:
 
     def _transform(self, records):
         messages = [record["message"] for record in records]
-        categorical = [[record["event"], record["level"], record["service"]] for record in records]
+        categorical = [
+            [
+                record["event"],
+                record["level"],
+                record["service"],
+                record["component"],
+            ]
+            for record in records
+        ]
         numeric = numpy.array([
-            [record["message_length"], record["digit_ratio"], record["special_ratio"], record["hour"], record["has_ip"]]
+            [
+                record["message_length"],
+                record["digit_ratio"],
+                record["special_ratio"],
+                record["hour"],
+                record["weekday"],
+                record["has_ip"],
+            ]
             for record in records
         ], dtype=float)
         return hstack([
@@ -89,8 +117,21 @@ class LogAnomalyModel:
         features = [self.extract_features(log) for log in logs]
         matrix = hstack([
             self.vectorizer.transform([item["message"] for item in features]),
-            self.encoder.transform([[item["event"], item["level"], item["service"]] for item in features]),
-            self.scaler.transform([[item["message_length"], item["digit_ratio"], item["special_ratio"], item["hour"], item["has_ip"]] for item in features]),
+            self.encoder.transform([
+                [item["event"], item["level"], item["service"], item["component"]]
+                for item in features
+            ]),
+            self.scaler.transform([
+                [
+                    item["message_length"],
+                    item["digit_ratio"],
+                    item["special_ratio"],
+                    item["hour"],
+                    item["weekday"],
+                    item["has_ip"],
+                ]
+                for item in features
+            ]),
         ])
         decisions = self.model.decision_function(matrix)
         predictions = []
@@ -105,17 +146,21 @@ class LogAnomalyModel:
                 reasons.append("uzun mesaj")
             if anomaly:
                 reasons.append("IsolationForest anomali skoru")
+            risk_level = "high" if score >= 0.75 else "medium" if score >= 0.60 else "low"
             predictions.append({
                 "is_anomaly": bool(anomaly),
                 "score": round(score, 4),
                 "reason": ", ".join(reasons) if reasons else "normal davranış",
+                "risk_level": risk_level,
                 "ban_recommended": bool(anomaly and item["has_ip"] and score >= 0.60),
-                "confidence": "high" if score >= 0.75 else "medium" if score >= 0.60 else "low",
+                "confidence": risk_level,
             })
         return predictions
 
     def load(self):
         bundle = load(self.model_path)
+        if bundle.get("model_version") != self.MODEL_VERSION:
+            raise ValueError("Model sürümü uyumsuz")
         self.vectorizer = bundle["vectorizer"]
         self.encoder = bundle["encoder"]
         self.scaler = bundle["scaler"]
@@ -132,4 +177,5 @@ class LogAnomalyModel:
             "model": self.model,
             "anomaly_threshold": self.anomaly_threshold,
             "trained_rows": self.trained_rows,
+            "model_version": self.MODEL_VERSION,
         }
