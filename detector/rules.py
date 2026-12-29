@@ -31,6 +31,11 @@ ALERT_EVENTS = {
     "pam_authentication_failures",
     "process_crash",
     "out_of_memory",
+    "windows_failure",
+    "windows_error",
+    "windows_access_denied",
+    "windows_audit_failure",
+    "windows_operation_failed",
 }
 
 

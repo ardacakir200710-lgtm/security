@@ -14,4 +14,5 @@ LOG_FILES = {
     "Apache": ("apache", LOG_DIR / "Apache_2k.log"),
     "Linux": ("linux", LOG_DIR / "Linux_2k.log"),
     "HDFS": ("hdfs", LOG_DIR / "HDFS_2k.log"),
+    "Windows": ("windows", LOG_DIR / "Windows_2k.log"),
 }

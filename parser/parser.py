@@ -24,6 +24,12 @@ HDFS_PATTERN = re.compile(
     r"(?:(?=.*?\b(?P<block_id>blk_-?\d+)\b))?"
     r"(?:(?=.*?\bsize\s+(?P<size>\d+)\b))?(?P<message>.*)$"
 )
+WINDOWS_PATTERN = re.compile(
+    r"^(?P<timestamp>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}),\s+"
+    r"(?P<level>\w+)\s+"
+    r"(?P<component>[^\s]+)\s+"
+    r"(?P<message>.*)$"
+)
 
 
 def parse_ssh(line):
@@ -146,5 +152,59 @@ def parse_hdfs(line):
     return {"service": "hdfs", "timestamp": timestamp, "level": level, "event": event, "username": None, "ip": ip, "port": port, "message": message}
 
 
+def parse_windows(line):
+    match = WINDOWS_PATTERN.search(line)
+    if not match:
+        return None
+
+    message = match.group("message").strip()
+    message_lower = message.lower()
+    level = match.group("level").upper()
+    component = match.group("component")
+
+    if "failed" in message_lower or "failure" in message_lower:
+        event = "windows_failure"
+    elif "error" in message_lower or level in {"ERROR", "CRITICAL"}:
+        event = "windows_error"
+    elif "warning" in message_lower or level == "WARNING":
+        event = "windows_warning"
+    elif "failed to" in message_lower or "cannot" in message_lower or "cannot" in message_lower:
+        event = "windows_operation_failed"
+    elif "permission denied" in message_lower or "access denied" in message_lower:
+        event = "windows_access_denied"
+    elif "audit success" in message_lower:
+        event = "windows_audit_success"
+    elif "audit failure" in message_lower:
+        event = "windows_audit_failure"
+    elif level == "INFO":
+        event = "windows_info"
+    else:
+        event = "windows_event"
+
+    timestamp = datetime.strptime(
+        match.group("timestamp"),
+        "%Y-%m-%d %H:%M:%S",
+    )
+
+    return {
+        "service": "windows",
+        "timestamp": timestamp,
+        "level": level,
+        "event": event,
+        "username": None,
+        "ip": None,
+        "port": None,
+        "component": component,
+        "message": message,
+    }
+
+
 def parser(log_type, line):
-    return {"ssh": parse_ssh, "apache": parse_apache, "linux": parse_linux, "hdfs": parse_hdfs}.get(log_type, lambda _: None)(line)
+    parsers = {
+        "ssh": parse_ssh,
+        "apache": parse_apache,
+        "linux": parse_linux,
+        "hdfs": parse_hdfs,
+        "windows": parse_windows,
+    }
+    return parsers.get(log_type, lambda _: None)(line)
