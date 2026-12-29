@@ -2,6 +2,7 @@ from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
+from typing import Any, Iterable, List, Mapping, Optional
 
 attempts = defaultdict(list)
 flagged_ips = set()
@@ -40,7 +41,8 @@ ALERT_EVENTS = {
 }
 
 
-def reset_analysis_state():
+def reset_analysis_state() -> None:
+    """Analiz sırasında biriken sayaçları, IP kümelerini ve alarmları sıfırlar."""
     attempts.clear()
     flagged_ips.clear()
     total_counts.clear()
@@ -52,7 +54,8 @@ def reset_analysis_state():
     alarm_records.clear()
 
 
-def _normalize_ip(ip):
+def _normalize_ip(ip: object) -> Optional[str]:
+    """IPv4/IPv6 adresini standart metne çevirir; geçersiz girdide None döndürür."""
     if not isinstance(ip, str) or not ip.strip():
         return None
     try:
@@ -61,13 +64,15 @@ def _normalize_ip(ip):
         return None
 
 
-def _normalize_timestamp(timestamp):
+def _normalize_timestamp(timestamp: datetime) -> datetime:
+    """Zaman damgasını UTC'ye alıp saat dilimi bilgisini kaldırır."""
     if timestamp.tzinfo is None:
         return timestamp
     return timestamp.astimezone(timezone.utc).replace(tzinfo=None)
 
 
-def detect_brute_force(service, ip, event, timestamp):
+def detect_brute_force(service, ip, event, timestamp) -> bool:
+    """Başarisiz girişleri 60 saniyelik pencerede sayip eşik aşimini bir kez bildirir."""
     normalized_event = event.strip().casefold() if isinstance(event, str) else ""
     normalized_ip = _normalize_ip(ip)
     if (
@@ -82,17 +87,26 @@ def detect_brute_force(service, ip, event, timestamp):
     normalized_timestamp = _normalize_timestamp(timestamp)
     key = (service.strip(), normalized_ip)
     insort(attempts[key], normalized_timestamp)
+
+    # Pencere dışındaki eski girişleri silerek sayımı yalnızca son 60 saniyede tut.
     cutoff = normalized_timestamp - TIME_WINDOW
     old_attempt_count = bisect_left(attempts[key], cutoff)
     if old_attempt_count:
         del attempts[key][:old_attempt_count]
+
+    # sliding window kodu - mantigini anlamadim.
     window_start_index = bisect_left(attempts[key], normalized_timestamp - TIME_WINDOW)
     window_end_index = bisect_right(attempts[key], normalized_timestamp)
     window_attempts = attempts[key][window_start_index:window_end_index]
     total_counts[key] += 1
+
+
     if len(window_attempts) < THRESHOLD or key in flagged_ips:
         return False
+
+    # eger yukaridaki kosul saglanmadiysa demekki bruteforce girisimi olmus olabilir.
     flagged_ips.add(key)
+
     alarm_records.append({
         "type": "BRUTE_FORCE",
         "severity": "critical",
@@ -104,7 +118,14 @@ def detect_brute_force(service, ip, event, timestamp):
     return True
 
 
-def detect_forbidden_access(service, ip, event, timestamp, message):
+def detect_forbidden_access(
+    service: str,
+    ip: Optional[str],
+    event: str,
+    timestamp: datetime,
+    message: str,
+) -> None:
+    """Yasak erişim sayacını artırır ve aynı servis/IP için ilk alarmı kaydeder."""
     if event != "forbidden_access" or not ip:
         return
     key = (service, ip)
@@ -121,7 +142,8 @@ def detect_forbidden_access(service, ip, event, timestamp, message):
         })
 
 
-def analyze(log):
+def analyze(log: Mapping[str, Any]) -> None:
+    """Tek bir ayrıştırılmış log kaydını sayaçlara ve tespit kurallarına aktarır."""
     if not log:
         return
     service = log.get("service")
@@ -143,7 +165,8 @@ def analyze(log):
     detect_forbidden_access(service, ip, event_normalized, timestamp, message)
 
 
-def analyze_many(logs):
+def analyze_many(logs: Iterable[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    """Kayıtları sırayla analiz eder; analyze() None döndürdüğü için liste boş kalır."""
     results = []
     for log in logs:
         if analyze(log) is not None:
