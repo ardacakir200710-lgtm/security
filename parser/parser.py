@@ -1,225 +1,354 @@
-import re
-from datetime import datetime
-from ipaddress import ip_address
+"""Ham log satırlarını ortak bir sözlük biçimine çevirir."""
 
-if __package__:
-    from .regex_patterns import *
-else:
-    from regex_patterns import *
+from datetime import datetime, timedelta
+
+from config import LOG_YEARS
+from ip_utils import normalize_ip
+
+from .regex_patterns import (
+    APACHE_CLIENT_PATTERN,
+    APACHE_PATTERN,
+    FROM_PATTERN,
+    HDFS_PATTERN,
+    HTTP_STATUS_PATTERN,
+    IPV4_PATTERN,
+    IPV4_WITH_PORT_PATTERN,
+    PAM_USER_PATTERN,
+    REPEATED_PATTERN,
+    RHOST_PATTERN,
+    SSH_ACCEPTED_PATTERN,
+    SSH_BREAK_IN_PATTERN,
+    SSH_CLOSED_PATTERN,
+    SSH_FAILED_PATTERN,
+    SSH_INVALID_USER_PATTERN,
+    SYSLOG_PATTERN,
+    WINDOWS_IP_PATTERN,
+    WINDOWS_PATTERN,
+)
+
+# Bazı kaynaklar seviyeyi kısaltır; karşılaştırma için hepsi tek yazıma çevrilir.
+LEVEL_ALIASES = {"WARN": "WARNING", "ERR": "ERROR", "CRIT": "CRITICAL"}
+# HTTP durum kodu -> bizim kullandığımız olay adı.
+HTTP_STATUS_EVENTS = {
+    "401": "http_unauthorized",
+    "403": "forbidden_access",
+    "404": "http_not_found",
+    "500": "http_internal_error",
+    "503": "http_unavailable",
+}
+# 29 Şubat için en fazla 8 yıl geriye bakmak yeterlidir (ör. 1896-1904).
+MAX_YEAR_LOOKBACK = 8
 
 
-def _valid_ip(value):
-    if not value:
-        return None
-    try:
-        return str(ip_address(value))
-    except ValueError:
-        return None
+# Adı "_" ile başlayan fonksiyonlar yalnızca bu dosyanın içinde kullanılır.
+# Parametrelerdeki "*" sonrası değerler adıyla verilmek zorundadır (source=... gibi).
+def _build_log(service, timestamp, level, event, message, *, source=None,
+               username=None, port=None, component=None, repeat=1):
+    """Tüm ayrıştırıcıların döndürdüğü ortak kaydı oluşturur.
 
-
-def _base_log(service, timestamp, level, event, message, **extra):
-    result = {
+    source bir IP ise "ip", değilse (ör. DNS adı) "remote_host" alanına yazılır.
+    repeat, satırın temsil ettiği olay sayısıdır ("message repeated N times").
+    """
+    level = str(level or "UNKNOWN").upper()
+    ip = normalize_ip(source)
+    return {
         "service": service,
         "timestamp": timestamp,
-        "level": str(level or "UNKNOWN").upper(),
+        "level": LEVEL_ALIASES.get(level, level),
         "event": event,
-        "username": extra.pop("username", None),
-        "ip": _valid_ip(extra.pop("ip", None)),
-        "port": extra.pop("port", None),
+        "username": (username or "").strip() or None,
+        "ip": ip,
+        "remote_host": source.lower() if source and not ip else None,
+        "port": port,
         "message": message.strip(),
+        "component": component,
+        "repeat": repeat,
     }
-    result.update(extra)
-    return result
 
 
-def parse_ssh(line):
-    timestamp_match = SSH_TIMESTAMP_PATTERN.search(line)
-    if not timestamp_match:
-        return None
-    log_time = datetime.strptime(f"2026 {timestamp_match.group('timestamp')}", "%Y %b %d %H:%M:%S")
-    message = line.strip()
-    message_lower = message.lower()
-    failed_match = SSH_PATTERN.search(line)
-    connection_match = SSH_CONNECTION_PATTERN.search(line)
-    ip_match = re.search(r"\b(?:rhost=|from\s+)(\d+\.\d+\.\d+\.\d+)", message)
-    port_match = re.search(r"\bport\s+(?P<port>\d+)", message)
-    username_match = re.search(r"\b(?:for\s+(?:invalid user\s+)?|user\s+)(?P<username>[^\s]+)", message)
-    if failed_match:
-        event, level, ip, port, username = "failed_login", "WARNING", failed_match.group("ip"), failed_match.group("port"), failed_match.group("username")
-    elif "authentication failure" in message_lower:
-        event, level = "authentication_failure", "WARNING"
-        ip, port, username = ip_match.group(1) if ip_match else None, port_match.group("port") if port_match else None, username_match.group("username") if username_match else None
-    elif "invalid user" in message_lower:
-        event, level = "invalid_user", "WARNING"
-        ip, port, username = ip_match.group(1) if ip_match else None, port_match.group("port") if port_match else None, username_match.group("username") if username_match else None
-    elif "accepted password" in message_lower or "accepted publickey" in message_lower:
-        event, level = "authentication_success", "INFO"
-        ip, port, username = ip_match.group(1) if ip_match else None, port_match.group("port") if port_match else None, username_match.group("username") if username_match else None
-    elif connection_match:
-        event, level, ip = "connection_closed", "INFO", connection_match.group("ip")
-        port, username = port_match.group("port") if port_match else None, None
-    else:
-        event, level = "ssh_event", "INFO"
-        ip, port, username = ip_match.group(1) if ip_match else None, port_match.group("port") if port_match else None, username_match.group("username") if username_match else None
-    return _base_log("ssh", log_time, level, event, message, username=username, ip=ip, port=port)
+def _parse_syslog_timestamp(value, year=None, now=None):
+    """Yılsız syslog tarihini çevirir; yıl verilmezse gelecekte kalmayan en yakın yılı seçer."""
+    # Yıl config.LOG_YEARS içinde tanımlıysa tahmine gerek yoktur.
+    if year is not None:
+        return datetime.strptime(f"{year} {value}", "%Y %b %d %H:%M:%S")
+
+    # Sunucu saatleri arasındaki küçük farklar için bir günlük pay bırakılır.
+    latest_allowed = (now or datetime.now()) + timedelta(days=1)
+    # Bu yıldan başlayıp geriye doğru, tarihi geçerli kılan ilk yılı arar.
+    for candidate_year in range(latest_allowed.year, latest_allowed.year - MAX_YEAR_LOOKBACK - 1, -1):
+        try:
+            timestamp = datetime.strptime(f"{candidate_year} {value}", "%Y %b %d %H:%M:%S")
+        except ValueError:
+            continue  # 29 Şubat bu yılda yok ya da tarih tamamen geçersiz.
+        if timestamp <= latest_allowed:
+            return timestamp
+    raise ValueError(f"Geçersiz syslog tarihi: {value}")
 
 
-def parse_apache(line):
-    match = APACHE_PATTERN.search(line)
+def _unwrap_repeated(message):
+    """"message repeated N times: [ ... ]" satırından asıl mesajı ve N değerini çıkarır."""
+    match = REPEATED_PATTERN.match(message)
+    if not match:
+        return message, 1
+    # Örnek: "message repeated 5 times: [ X ]" -> ("X", 5)
+    return match.group("message"), max(1, int(match.group("count")))
+
+
+# Kalıbı metinde arar; bulursa istenen isimli parçayı, bulamazsa None döndürür.
+def _group(pattern, text, name):
+    match = pattern.search(text)
+    return match.group(name) if match else None
+
+
+def _classify_ssh(message):
+    """SSH mesajından (olay, seviye, alanlar) üçlüsünü çıkarır."""
+    # Kalıplar sırayla denenir; ilk eşleşen kalıp olayın türünü belirler.
+    for pattern, event, level in (
+        (SSH_FAILED_PATTERN, "failed_login", "WARNING"),
+        (SSH_INVALID_USER_PATTERN, "invalid_user", "WARNING"),
+        (SSH_ACCEPTED_PATTERN, "authentication_success", "INFO"),
+        (SSH_CLOSED_PATTERN, "connection_closed", "INFO"),
+    ):
+        match = pattern.match(message)
+        if match:
+            # groupdict(), kalıptaki isimli parçaları {"username": ..., "source": ...} yapar.
+            return event, level, match.groupdict()
+
+    match = SSH_BREAK_IN_PATTERN.match(message)
+    if match:
+        # Uyarının iki yazımı var; hangisi eşleştiyse IP o gruptan alınır.
+        source = match.group("reverse_source") or match.group("address_source").rstrip(",")
+        return "possible_break_in", "WARNING", {"source": source}
+
+    rhost = _group(RHOST_PATTERN, message, "source")
+    if rhost and "authentication failure" in message.lower():
+        # sshd aynı deneme için "Failed password" satırı da yazar. Denemenin iki
+        # kez sayılmaması için PAM satırı ayrı bir olay olarak tutulur.
+        username = _group(PAM_USER_PATTERN, message, "username")
+        return "pam_authentication_failures", "WARNING", {"source": rhost, "username": username}
+
+    # "from" sonrası her zaman adres olmayabilir; yalnızca geçerli IP kabul edilir.
+    return "ssh_event", "INFO", {"source": normalize_ip(_group(FROM_PATTERN, message, "source"))}
+
+
+# Her parse_* fonksiyonu aynı yolu izler: satırı kalıpla eşleştir, tarihi çevir,
+# olay türünü belirle, ortak biçimde kayıt döndür. Eşleşme yoksa None döner.
+def parse_ssh(line, year=None):
+    match = SYSLOG_PATTERN.match(line)
     if not match:
         return None
+    timestamp = _parse_syslog_timestamp(match.group("timestamp"), year)
+    original_message = match.group("message")
+    message, repeat = _unwrap_repeated(original_message)
+    event, level, fields = _classify_ssh(message)
+    # **fields, sözlükteki source/username/port değerlerini ayrı parametreler olarak geçirir.
+    return _build_log("ssh", timestamp, level, event, original_message, repeat=repeat, **fields)
+
+
+# Mesaj içindeki ifadelere göre olay adını seçer. Sıra önemlidir: ilk uyan kural kazanır.
+def _apache_event(message, level):
+    message_lower = message.lower()
+    status_event = HTTP_STATUS_EVENTS.get(_group(HTTP_STATUS_PATTERN, message, "status"))
+    if status_event:
+        return status_event
+    if "forbidden" in message_lower or "client denied by server configuration" in message_lower:
+        return "forbidden_access"
+    if "not found" in message_lower:
+        return "http_not_found"
+    if "unauthorized" in message_lower:
+        return "http_unauthorized"
+    if "internal server error" in message_lower:
+        return "http_internal_error"
+    if "service unavailable" in message_lower:
+        return "http_unavailable"
+    if "authentication failure" in message_lower or "password mismatch" in message_lower:
+        return "authentication_failure"
+    if "can't find child" in message_lower:
+        return "worker_error"
+    if "error state" in message_lower or "child init" in message_lower or level == "ERROR":
+        return "server_error"
+    return "notice"
+
+
+def _apache_client(message, has_port):
+    """[client ...] alanından (ip, port) çıkarır; Apache 2.4 IPv6'ya da port ekler."""
+    client = _group(APACHE_CLIENT_PATTERN, message, "client")
+    if not client:
+        return None, None
+    ipv4 = IPV4_WITH_PORT_PATTERN.match(client)
+    if ipv4:
+        return normalize_ip(ipv4.group("ip")), ipv4.group("port")
+    if has_port:
+        # IPv6'nın içinde de ":" vardır; port her zaman sonuncu ":" sonrasındadır.
+        address, _, port = client.rpartition(":")
+        return normalize_ip(address), port
+    return normalize_ip(client), None
+
+
+def parse_apache(line, year=None):
+    match = APACHE_PATTERN.match(line)
+    if not match:
+        return None
+    raw_timestamp = match.group("timestamp")
+    # Apache 2.4 saniyenin kesirini de yazar (04:47:44.123456); %f bu kısmı okur.
+    timestamp_format = "%a %b %d %H:%M:%S.%f %Y" if "." in raw_timestamp else "%a %b %d %H:%M:%S %Y"
+    timestamp = datetime.strptime(raw_timestamp, timestamp_format)
     message = match.group("message").strip()
-    message_lower = message.lower()
     level = match.group("level").upper()
-    if "directory index forbidden" in message_lower or "forbidden" in message_lower:
-        event = "forbidden_access"
-    elif re.search(r"\b404\b", message_lower) or "not found" in message_lower:
-        event = "http_not_found"
-    elif re.search(r"\b401\b", message_lower) or "unauthorized" in message_lower:
-        event = "http_unauthorized"
-    elif re.search(r"\b500\b", message_lower) or "internal server error" in message_lower:
-        event = "http_internal_error"
-    elif re.search(r"\b503\b", message_lower) or "service unavailable" in message_lower:
-        event = "http_unavailable"
-    elif "authentication failure" in message_lower or "password mismatch" in message_lower:
-        event = "authentication_failure"
-    elif "can't find child" in message_lower:
-        event = "worker_error"
-    elif "error state" in message_lower or "child init" in message_lower or level == "ERROR":
-        event = "server_error"
-    else:
-        event = "notice"
-    ip_match = re.search(r"\[client\s+(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\]", message)
-    timestamp = datetime.strptime(match.group("timestamp"), "%a %b %d %H:%M:%S %Y")
-    return _base_log("apache", timestamp, level, event, message, ip=ip_match.group(1) if ip_match else None)
+    ip, port = _apache_client(message, has_port=match.group("module") is not None)
+    return _build_log("apache", timestamp, level, _apache_event(message, level), message, source=ip, port=port)
 
 
-def parse_linux(line):
-    match = LINUX_PATTERN.search(line)
-    if not match:
-        return None
-    message = match.group("message")
+# Linux mesajının olay adını seçer; ilgilenmediğimiz satırlarda None döner.
+def _linux_event(process, message):
     message_lower = message.lower()
+    if message_lower.startswith("pam_unix(sshd:") and "authentication failure" in message_lower:
+        return "pam_authentication_failures"  # Bkz. _classify_ssh: "Failed password" ile aynı deneme.
     if "authentication failure" in message_lower or "failed password" in message_lower:
-        event = "authentication_failure"
-    elif "accepted password" in message_lower or "accepted publickey" in message_lower:
-        event = "authentication_success"
-    elif "session opened" in message_lower:
-        event = "session_opened"
-    elif "session closed" in message_lower:
-        event = "session_closed"
-    elif "sudo:" in message_lower:
-        event = "sudo_command"
-    elif "segmentation fault" in message_lower or "segfault" in message_lower:
-        event = "process_crash"
-    elif "out of memory" in message_lower or "oom-killer" in message_lower:
-        event = "out_of_memory"
-    elif "connection refused" in message_lower:
-        event = "connection_refused"
-    elif "connection reset" in message_lower:
-        event = "connection_reset"
-    else:
-        event = None
-    user_match = re.search(r"\b(?:user|ruser)=([^\s]+)", message)
-    if not user_match and "failed password" in message_lower:
-        user_match = re.search(r"Failed password for (?:invalid user )?(\S+)", message, re.IGNORECASE)
-    ip_match = re.search(r"\brhost=([^\s]+)", message)
-    if not ip_match:
-        ip_match = re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", message)
-    timestamp = datetime.strptime(f"2026 {match.group('timestamp')}", "%Y %b %d %H:%M:%S")
-    ip = ip_match.group(1) if ip_match and ip_match.lastindex else ip_match.group(0) if ip_match else None
-    return _base_log(
-        "linux",
-        timestamp,
-        "WARNING" if event == "authentication_failure" else "INFO",
-        event,
-        message,
-        username=user_match.group(1) if user_match else None,
-        ip=ip,
+        return "authentication_failure"
+    if "accepted password" in message_lower or "accepted publickey" in message_lower:
+        return "authentication_success"
+    if "session opened" in message_lower:
+        return "session_opened"
+    if "session closed" in message_lower:
+        return "session_closed"
+    if process == "sudo" and "command=" in message_lower:
+        return "sudo_command"
+    if "segmentation fault" in message_lower or "segfault" in message_lower:
+        return "process_crash"
+    if "out of memory" in message_lower or "oom-killer" in message_lower:
+        return "out_of_memory"
+    if "connection refused" in message_lower:
+        return "connection_refused"
+    if "connection reset" in message_lower:
+        return "connection_reset"
+    return None
+
+
+def _linux_source(message):
+    """Uzak adresi bulur: önce rhost= (IP veya DNS adı), sonra "from <ip>", sonra ilk IPv4."""
+    return (
+        _group(RHOST_PATTERN, message, "source")
+        or normalize_ip(_group(FROM_PATTERN, message, "source"))
+        or normalize_ip(_group(IPV4_PATTERN, message, "ip"))
     )
 
 
-def parse_hdfs(line):
-    match = HDFS_PATTERN.search(line)
+def parse_linux(line, year=None):
+    match = SYSLOG_PATTERN.match(line)
     if not match:
         return None
-    message = match.group("message").strip()
-    level = match.group("level").upper()
+    timestamp = _parse_syslog_timestamp(match.group("timestamp"), year)
+    process = match.group("process")
+    original_message = match.group("message")
+    message, repeat = _unwrap_repeated(original_message)
+
+    # Linux logunda da sshd satırları bulunabilir; onlar için SSH kalıpları kullanılır.
+    ssh_match = SSH_FAILED_PATTERN.match(message) or SSH_ACCEPTED_PATTERN.match(message)
+    if ssh_match:
+        fields = ssh_match.groupdict()
+    else:
+        username = _group(PAM_USER_PATTERN, message, "username")
+        # sudo satırı "bob : TTY=pts/0 ; ... COMMAND=..." biçimindedir; ilk parça kullanıcıdır.
+        if process == "sudo" and not username:
+            username = message.partition(" : ")[0].strip() if " : " in message else None
+        fields = {"source": _linux_source(message), "username": username}
+
+    event = _linux_event(process, message)
+    level = "WARNING" if event in ("authentication_failure", "pam_authentication_failures") else "INFO"
+    return _build_log("linux", timestamp, level, event, original_message, repeat=repeat, **fields)
+
+
+# HDFS mesajının olay adını seçer.
+def _hdfs_event(message, level):
     message_lower = message.lower()
     if "got exception" in message_lower or level in ("ERROR", "FATAL"):
-        event = "hdfs_exception"
-    elif "deleting block" in message_lower or "to delete" in message_lower:
-        event = "block_deleted"
-    elif "receiving block" in message_lower:
-        event = "block_receiving"
-    elif "received block" in message_lower:
-        event = "block_received"
-    elif "served block" in message_lower:
-        event = "block_served"
-    elif "verification succeeded" in message_lower:
-        event = "block_verified"
-    elif "terminating" in message_lower:
-        event = "packet_responder_terminating"
-    elif "replicate" in message_lower or "transfer block" in message_lower:
-        event = "block_transfer"
-    else:
-        event = "hdfs_event"
-    ip = match.group("ip")
-    port = match.group("port")
-    timestamp = datetime.strptime(f"{match.group('date')} {match.group('time')}", "%y%m%d %H%M%S")
-    return _base_log("hdfs", timestamp, level, event, message, ip=ip, port=port)
+        return "hdfs_exception"
+    if "deleting block" in message_lower or "to delete" in message_lower:
+        return "block_deleted"
+    if "receiving block" in message_lower:
+        return "block_receiving"
+    if "received block" in message_lower:
+        return "block_received"
+    if "served block" in message_lower:
+        return "block_served"
+    if "verification succeeded" in message_lower:
+        return "block_verified"
+    if "terminating" in message_lower:
+        return "packet_responder_terminating"
+    if "replicate" in message_lower or "transfer block" in message_lower:
+        return "block_transfer"
+    return "hdfs_event"
 
 
-def parse_windows(line):
-    match = WINDOWS_PATTERN.search(line)
+def parse_hdfs(line, year=None):
+    match = HDFS_PATTERN.match(line)
     if not match:
         return None
-
+    timestamp = datetime.strptime(f"{match.group('date')} {match.group('time')}", "%y%m%d %H%M%S")
     message = match.group("message").strip()
+    level = match.group("level")
+    # Mesajda birden fazla IP olabilir; ilk geçen adres kaynak kabul edilir.
+    address = IPV4_PATTERN.search(message)
+    return _build_log(
+        "hdfs", timestamp, level, _hdfs_event(message, level), message,
+        source=normalize_ip(address.group("ip")) if address else None,
+        port=address.group("port") if address else None,
+    )
+
+
+# Windows mesajının olay adını seçer; özel durumlar genel olanlardan önce denenir.
+def _windows_event(message, level):
     message_lower = message.lower()
-    level = match.group("level").upper()
-    component = match.group("component")
-
     if "audit failure" in message_lower:
-        event = "windows_audit_failure"
-    elif "audit success" in message_lower:
-        event = "windows_audit_success"
-    elif "access denied" in message_lower or "permission denied" in message_lower:
-        event = "windows_access_denied"
-    elif "failed" in message_lower or "failure" in message_lower:
-        event = "windows_failure"
-    elif "error" in message_lower or level in {"ERROR", "CRITICAL"}:
-        event = "windows_error"
-    elif "warning" in message_lower or level == "WARNING":
-        event = "windows_warning"
-    elif level == "INFO":
-        event = "windows_info"
-    else:
-        event = "windows_event"
+        return "windows_audit_failure"
+    if "audit success" in message_lower:
+        return "windows_audit_success"
+    if "access denied" in message_lower or "permission denied" in message_lower:
+        return "windows_access_denied"
+    if "failed" in message_lower or "failure" in message_lower:
+        return "windows_failure"
+    if "error" in message_lower or level in {"ERROR", "CRITICAL"}:
+        return "windows_error"
+    if "warning" in message_lower or level == "WARNING":
+        return "windows_warning"
+    if level == "INFO":
+        return "windows_info"
+    return "windows_event"
 
-    timestamp = datetime.strptime(
-        match.group("timestamp"),
-        "%Y-%m-%d %H:%M:%S",
-    )
 
-    ip_match = IP_PATTERN.search(message)
-    return _base_log(
-        "windows",
-        timestamp,
-        level,
-        event,
-        message,
-        ip=_valid_ip(ip_match.group(0)) if ip_match else None,
-        component=component,
+def parse_windows(line, year=None):
+    match = WINDOWS_PATTERN.match(line)
+    if not match:
+        return None
+    timestamp = datetime.strptime(match.group("timestamp"), "%Y-%m-%d %H:%M:%S")
+    message = match.group("message").strip()
+    level = match.group("level").upper()
+    return _build_log(
+        "windows", timestamp, level, _windows_event(message, level), message,
+        source=normalize_ip(_group(WINDOWS_IP_PATTERN, message, "ip")),
+        component=match.group("component"),
     )
 
 
-def parser(log_type, line):
-    parsers = {
-        "ssh": parse_ssh,
-        "apache": parse_apache,
-        "linux": parse_linux,
-        "hdfs": parse_hdfs,
-        "windows": parse_windows,
-    }
-    return parsers.get(log_type, lambda _: None)(line)
+# Log türü -> o türü ayrıştıran fonksiyon. Yeni bir tür eklemek için buraya yazılır.
+PARSERS = {
+    "ssh": parse_ssh,
+    "apache": parse_apache,
+    "linux": parse_linux,
+    "hdfs": parse_hdfs,
+    "windows": parse_windows,
+}
+
+
+def parse_line(log_type, line):
+    """Satırı ayrıştırır; biçimi tanınmayan veya tarihi geçersiz satırda None döndürür."""
+    parse = PARSERS.get(log_type)
+    if parse is None:
+        return None
+    try:
+        return parse(line.strip(), year=LOG_YEARS.get(log_type))
+    # strptime geçersiz tarihte ValueError verir. Tek bozuk satır tüm analizi
+    # durdurmasın diye satır "eşleşmedi" sayılır.
+    except ValueError:
+        return None
