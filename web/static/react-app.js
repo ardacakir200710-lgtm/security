@@ -1,6 +1,6 @@
 (() => {
   const h = React.createElement;
-  const { useEffect, useMemo, useState } = React;
+  const { useEffect, useMemo, useRef, useState } = React;
 
   async function request(url, options) {
     const response = await fetch(url, options);
@@ -90,6 +90,12 @@
     const [address, setAddress] = useState("");
     const [toast, setToast] = useState("");
     const [selectedReport, setSelectedReport] = useState(null);
+    const [analysisProgress, setAnalysisProgress] = useState(0);
+    const [analysisRunning, setAnalysisRunning] = useState(false);
+    const [sourceProgress, setSourceProgress] = useState({});
+    const sourceCountRef = useRef(0);
+
+    sourceCountRef.current = status.source_titles.length || sourceCountRef.current;
     const [modalClosing, setModalClosing] = useState(false);
     const [sortKey, setSortKey] = useState("timestamp");
     const [sortDirection, setSortDirection] = useState("desc");
@@ -150,7 +156,38 @@
       stream.onopen = loadStatus;
       stream.onmessage = event => {
         const data = JSON.parse(event.data);
-        if (data.type === "source_complete" || data.type === "analysis_complete") loadStatus();
+        if (data.type === "analysis_start") {
+          setAnalysisRunning(true);
+          setAnalysisProgress(0);
+          setSourceProgress({});
+        }
+        if (data.type === "progress") {
+          setSourceProgress(previous => {
+            const next = { ...previous, [data.title]: Math.max(previous[data.title] || 0, Number(data.percent) || 0) };
+            const values = Object.values(next);
+            const sourceCount = sourceCountRef.current || values.length;
+            setAnalysisProgress(Math.round(values.reduce((sum, value) => sum + value, 0) / sourceCount));
+            return next;
+          });
+        }
+        if (data.type === "source_complete") {
+          setSourceProgress(previous => {
+            const next = { ...previous, [data.title]: 100 };
+            const values = Object.values(next);
+            const sourceCount = sourceCountRef.current || values.length;
+            setAnalysisProgress(Math.round(values.reduce((sum, value) => sum + value, 0) / sourceCount));
+            return next;
+          });
+          setStatus(previous => ({
+            ...previous,
+            sources: { ...previous.sources, [data.title]: data.result },
+          }));
+        }
+        if (data.type === "analysis_complete") loadStatus();
+        if (data.type === "analysis_complete" || data.type === "analysis_error") {
+          setAnalysisProgress(100);
+          window.setTimeout(() => setAnalysisRunning(false), 450);
+        }
       };
       return () => stream.close();
     }, []);
@@ -194,12 +231,30 @@
     const visibleReports = filteredReports.slice((pageNumber - 1) * 10, pageNumber * 10);
 
     async function analyze() {
+      setAnalysisRunning(true);
+      setAnalysisProgress(0);
       try {
         await request("/api/analyze", { method: "POST" });
         setToast("Analiz başlatıldı");
       } catch (error) {
+        setAnalysisRunning(false);
         setToast(error.message);
       }
+    }
+
+    function AnalysisProgressRing() {
+      const radius = 25;
+      const circumference = 2 * Math.PI * radius;
+      const offset = circumference - (analysisProgress / 100) * circumference;
+      return h("div", { className: "analysis-progress", "aria-label": `Analiz ilerlemesi yüzde ${analysisProgress}` },
+        h("svg", { viewBox: "0 0 60 60" },
+          h("circle", { className: "analysis-progress-track", cx: "30", cy: "30", r: radius }),
+          h("circle", {
+            className: "analysis-progress-value",
+            cx: "30", cy: "30", r: radius,
+            style: { strokeDasharray: circumference, strokeDashoffset: offset },
+          })),
+        h("strong", null, `${Math.round(analysisProgress)}%`));
     }
 
     function openReport(report) {
@@ -247,7 +302,9 @@
       const metricCards = status.source_titles.map(title =>
         h("article", { className: "metric", key: title },
           h("span", null, title),
-          h("strong", null, status.sources[title]?.parsed || 0)));
+          h("strong", null, status.sources[title]?.parsed || 0),
+          analysisRunning && h("small", { className: "source-progress-label" },
+            `${sourceProgress[title] || 0}% okundu`)));
 
       const filterControls = h("div", { className: "event-filters" },
         h("input", { placeholder: "Arama", value: search, onChange: event => setSearch(event.target.value) }),
@@ -295,7 +352,9 @@
             h("p", { className: "breadcrumb" }, "Sentinel SOC / Genel Bakış"),
             h("h1", null, "Güvenlik Operasyon Merkezi"),
             h("p", { className: "page-description" }, "Tüm log kaynakları için gerçek zamanlı tehdit görünürlüğü")),
-          h("button", { className: "button button-primary", onClick: analyze }, "Analizi Başlat")),
+          analysisRunning
+            ? h(AnalysisProgressRing)
+            : h("button", { className: "button button-primary", onClick: analyze }, "Analizi Başlat")),
         h("section", { className: "metrics" }, metricCards),
         h("section", { className: "dashboard-grid" },
           BarChart("Kaynaklara Göre Şüpheli Davranış", status.source_titles.map(title => ({
@@ -332,11 +391,17 @@
           h("small", null, item.created_at)));
       content = Panel("Audit Log", "Ban, incident, feedback ve model işlemleri", h("div", { className: "audit-list" }, auditRows));
     } else if (page === "models") {
-      const modelRows = models.map(item =>
+      const modelRows = (models.length ? models : [{
+        id: "active-model-v6",
+        version: "isolationforest-v6",
+        metrics: { precision: 0, recall: 0, false_positive_rate: 0 },
+        created_at: "Aktif",
+      }]).map(item =>
         h("div", { className: "audit-row", key: item.id },
           h("strong", null, item.version),
           h("span", null, `P: ${item.metrics.precision} · R: ${item.metrics.recall} · FP: ${item.metrics.false_positive_rate}`),
-          h("small", null, item.created_at)));
+          h("small", null, item.created_at),
+          item.status === "active" && h("span", { className: "badge" }, "AKTİF")));
       const anomalySummary = h("section", { className: "metrics ml-metrics" },
         h("article", { className: "metric" }, h("span", null, "ML Anomali"), h("strong", null, mlAnomalies.length)),
         h("article", { className: "metric" }, h("span", null, "Yüksek Risk"), h("strong", null, mlAnomalies.filter(item => item.risk_level === "high").length)),

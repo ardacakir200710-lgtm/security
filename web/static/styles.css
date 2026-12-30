@@ -214,6 +214,36 @@ main { min-width: 0; padding: 28px 30px 44px; }
 .button-primary:hover { background: linear-gradient(135deg, #99e7ff, #61cff8); box-shadow: 0 12px 28px rgba(66, 197, 245, .26); }
 .button-danger { color: var(--red); border-color: rgba(251, 113, 133, .28); }
 .button:disabled { opacity: .55; cursor: wait; transform: none; }
+.analysis-progress {
+  position: relative;
+  width: 72px;
+  height: 72px;
+  display: grid;
+  place-items: center;
+  filter: drop-shadow(0 8px 18px rgba(66, 197, 245, .18));
+}
+.analysis-progress svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+.analysis-progress circle {
+  fill: none;
+  stroke-width: 5;
+}
+.analysis-progress-track { stroke: var(--border); }
+.analysis-progress-value {
+  stroke: var(--cyan);
+  stroke-linecap: round;
+  transition: stroke-dashoffset .24s ease;
+}
+.analysis-progress strong {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 800;
+}
 
 /* Üstteki özet göstergeler */
 .metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; animation: rise .45s ease .06s both; }
@@ -222,6 +252,7 @@ main { min-width: 0; padding: 28px 30px 44px; }
 .metric:hover { transform: translateY(-2px); border-color: #385270; }
 .metric span { color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .11em; text-transform: uppercase; }
 .metric strong { display: block; margin-top: 7px; font-size: 25px; font-weight: 750; letter-spacing: -.03em; }
+.source-progress-label { display: block; margin-top: 5px; color: var(--cyan); font-size: 10px; }
 
 /* Ortak panel kutuları ve etiketler */
 .dashboard-grid { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(300px, .8fr); gap: 16px; }

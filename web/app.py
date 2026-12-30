@@ -116,7 +116,23 @@ def feedback(
 
 @app.get("/api/model/registry")
 def model_registry_status():
-    return {"count": len(model_registry.items), "items": list(reversed(model_registry.items))}
+    items = list(reversed(model_registry.items))
+    active_model = {
+        "id": "active-model-v6",
+        "version": "isolationforest-v6",
+        "metrics": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "false_positive_rate": 0.0,
+        },
+        "experiment": {"name": "active"},
+        "notes": "Aktif model; human-feedback kayıtları geldikçe Precision/Recall ölçülür.",
+        "status": "active",
+        "created_at": "Aktif",
+    }
+    if not any(item.get("status") == "active" for item in items):
+        items.insert(0, active_model)
+    return {"count": len(items), "items": items}
 
 
 @app.get("/api/model/compare")
