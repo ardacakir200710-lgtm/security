@@ -1,6 +1,7 @@
 """Log kaynaklarını analiz eder, sonuçları saklar ve ilerlemeyi yayınlar."""
 
 import logging
+from datetime import timedelta
 from pathlib import Path
 from threading import Lock
 
@@ -21,6 +22,16 @@ SOURCE_RELIABILITY = {"OpenSSH": 0.90, "Apache": 0.85, "Linux": 0.90, "HDFS": 0.
 SEVERITY_SCORE = {"critical": 40, "high": 30, "medium": 20, "low": 10}
 
 
+def _severity_from_risk_score(risk_score):
+    if risk_score >= 80:
+        return "critical"
+    if risk_score >= 60:
+        return "high"
+    if risk_score >= 30:
+        return "medium"
+    return "low"
+
+
 def _format_timestamp(timestamp):
     return timestamp.isoformat(sep=" ", timespec="seconds")
 
@@ -38,6 +49,25 @@ def build_security_report(source_title, logs, detector):
         # Her (servis, adres, olay) üçlüsü için tek özet tutulur: toplam sayı ve en son kayıt.
         group = grouped.setdefault((log["service"], remote, event_type), {"count": 0, "latest": log})
         group["count"] += log["repeat"]
+        if event_type == "failed_login":
+            interval_start = log["timestamp"].replace(
+                minute=log["timestamp"].minute // 5 * 5,
+                second=0,
+                microsecond=0,
+            )
+            interval_end = interval_start + timedelta(minutes=4)
+            interval = (
+                f"{interval_start:%Y-%m-%d %H:%M} - "
+                f"{interval_end:%H:%M}"
+            )
+            attempts = group.setdefault("attempts_by_interval", {})
+            attempts[interval] = attempts.get(interval, 0) + log["repeat"]
+            group.setdefault("activities", []).append({
+                "timestamp": _format_timestamp(log["timestamp"]),
+                "username": log.get("username"),
+                "attempts": log["repeat"],
+                "message": log["message"],
+            })
         if log["timestamp"] > group["latest"]["timestamp"]:
             group["latest"] = log
 
@@ -47,11 +77,12 @@ def build_security_report(source_title, logs, detector):
         # Aynı adres için brute-force alarmı varsa satırın türü ve önemi yükseltilir.
         alarm = detector.brute_force_alarms.get((service, remote)) if event == "failed_login" else None
         mitre = mitre_for_event(event)
-        severity = alarm["severity"] if alarm else SEVERITY_BY_LEVEL.get(latest["level"], "medium")
+        base_severity = alarm["severity"] if alarm else SEVERITY_BY_LEVEL.get(latest["level"], "medium")
         repeat_score = min(25, group["count"] * 2)
         source_score = round(SOURCE_RELIABILITY.get(source_title, 0.70) * 20)
         ip_history_score = min(15, len({key[2] for key in grouped if key[1] == remote}) * 5)
-        risk_score = min(100, SEVERITY_SCORE.get(severity, 10) + repeat_score + source_score + ip_history_score)
+        risk_score = min(100, SEVERITY_SCORE.get(base_severity, 10) + repeat_score + source_score + ip_history_score)
+        severity = _severity_from_risk_score(risk_score)
         item = {
             "type": "BRUTE_FORCE" if alarm else event,
             "severity": severity,
@@ -68,6 +99,15 @@ def build_security_report(source_title, logs, detector):
         if alarm:
             item["attempts_in_window"] = alarm["attempts"]
             item["window_seconds"] = int(detector.window.total_seconds())
+        if event == "failed_login" and alarm:
+            item["attempts_by_interval"] = [
+                {"interval": interval, "count": count}
+                for interval, count in sorted(
+                    group["attempts_by_interval"].items(),
+                    key=lambda entry: (-entry[1], entry[0]),
+                )[:5]
+            ]
+            item["activities"] = sorted(group["activities"], key=lambda activity: activity["timestamp"])
         report.append(item)
     return report
 

@@ -17,11 +17,64 @@
       content);
   }
 
+  function AttemptChart(intervals) {
+    const ordered = [...intervals].sort((left, right) => left.interval.localeCompare(right.interval));
+    const width = 640;
+    const height = 250;
+    const left = 58;
+    const right = 624;
+    const top = 20;
+    const bottom = 195;
+    const maxAttempts = Math.max(1, ...ordered.map(item => item.count));
+    const times = ordered.map(item => Date.parse(`${item.interval.slice(0, 16).replace(" ", "T")}:00`));
+    const minTime = Math.min(...times);
+    const maxTime = Math.max(...times);
+    const points = ordered.map((item, index) => {
+      const x = minTime === maxTime
+        ? left + (right - left) / 2
+        : left + (times[index] - minTime) / (maxTime - minTime) * (right - left);
+      const y = bottom - item.count / maxAttempts * (bottom - top);
+      return { ...item, x, y };
+    });
+    const yTicks = [...new Set([0, 0.25, 0.5, 0.75, 1].map(fraction => Math.round(maxAttempts * fraction)))];
+    return h("div", { className: "attempt-timeline" },
+      h("strong", null, "En yoğun 5 dakikalık aralıklar"),
+      h("p", { className: "attempt-chart-caption" }, "X: zaman · Y: deneme sayısı"),
+      h("div", { className: "attempt-chart-scroll" },
+        h("svg", {
+          className: "attempt-chart",
+          viewBox: `0 0 ${width} ${height}`,
+          role: "img",
+          "aria-label": "Beş dakikalık aralıklara göre başarısız giriş denemeleri çizgi grafiği",
+        },
+        ...yTicks.map(value => {
+          const y = bottom - value / maxAttempts * (bottom - top);
+          return h("g", { key: `tick-${value}` },
+            h("line", { className: "attempt-chart-grid", x1: left, y1: y, x2: right, y2: y }),
+            h("text", { x: left - 9, y: y + 4, textAnchor: "end" }, value));
+        }),
+        h("line", { className: "attempt-chart-axis", x1: left, y1: top, x2: left, y2: bottom }),
+        h("line", { className: "attempt-chart-axis", x1: left, y1: bottom, x2: right, y2: bottom }),
+        h("polyline", {
+          className: "attempt-chart-line",
+          fill: "none",
+          points: points.map(point => `${point.x},${point.y}`).join(" "),
+        }),
+        ...points.flatMap(point => [
+          h("circle", { className: "attempt-chart-point", key: `point-${point.interval}`, cx: point.x, cy: point.y, r: 4 },
+            h("title", null, `${point.interval}: ${point.count} deneme`)),
+          h("text", { className: "attempt-chart-x-label", key: `label-${point.interval}`, x: point.x, y: bottom + 20, textAnchor: "middle" },
+            point.interval.slice(11, 16)),
+        ]))));
+  }
+
   function DetailsDrawer({ report, onClose, onBanned, bannedAddresses, closing }) {
     const [opened, setOpened] = useState(false);
+    const [expandedActivity, setExpandedActivity] = useState(null);
 
     useEffect(() => {
       setOpened(false);
+      setExpandedActivity(null);
       const timer = window.setTimeout(() => setOpened(true), 60);
       return () => window.clearTimeout(timer);
     }, [report]);
@@ -45,7 +98,33 @@
               h("div", { className: "detail" }, h("small", null, "Servis"), h("strong", null, item.service)),
               h("div", { className: "detail" }, h("small", null, "Önem"), h("strong", null, item.severity)),
               h("div", { className: "detail" }, h("small", null, "Risk"), h("strong", null, `${item.risk_score || 0} / 100`)),
-              h("div", { className: "detail" }, h("small", null, "Son bulgu"), h("strong", null, item.timestamp))),
+              h("div", { className: "detail" }, h("small", null, "Son bulgu"), h("strong", null, item.timestamp)),
+              item.attempts_by_interval?.length > 0 && h("div", { className: "detail" },
+                h("small", null, "Toplam başarısız giriş"), h("strong", null, item.count))),
+            item.attempts_by_interval?.length > 0 && AttemptChart(item.attempts_by_interval),
+            item.activities?.length > 0 && h("div", { className: "activity-table-section" },
+              h("button", {
+                className: "button",
+                type: "button",
+                "aria-expanded": expandedActivity === index,
+                "aria-controls": `activity-table-${index}`,
+                onClick: () => setExpandedActivity(expandedActivity === index ? null : index),
+              }, expandedActivity === index ? "Aktivite tablosunu gizle" : "Aktivite tablosunu göster"),
+              expandedActivity === index && h("div", {
+                className: "table-scroll",
+                id: `activity-table-${index}`,
+              }, h("table", { className: "activity-table" },
+                h("thead", null, h("tr", null,
+                  h("th", null, "Zaman"),
+                  h("th", null, "Kullanıcı"),
+                  h("th", null, "Deneme"),
+                  h("th", null, "Log mesajı"))),
+                h("tbody", null, item.activities.map((activity, activityIndex) =>
+                  h("tr", { key: `${activity.timestamp}-${activityIndex}` },
+                    h("td", null, activity.timestamp),
+                    h("td", null, activity.username || "-"),
+                    h("td", null, activity.attempts),
+                    h("td", null, activity.message))))))),
             h("div", { className: "mitre-list" },
               (item.mitre || []).map(tag => h("span", { className: "mitre-tag", key: tag.id }, `${tag.id} · ${tag.name}`))),
             item.message && h("div", { className: "message" }, item.message))),
@@ -203,20 +282,24 @@
           if (item.timestamp > report.timestamp) report.timestamp = item.timestamp;
         });
       });
-      return [...grouped.values()].map(report => ({
-        ...report,
-        summary: report.entries.map(item => item.type).join(", "),
-        source: [...new Set(report.entries.map(item => item.source))].join(", "),
-        severity: report.entries[0]?.severity || "medium",
-        risk: Math.max(...report.entries.map(item => item.risk_score || 0)),
-      }));
+      return [...grouped.values()].map(report => {
+        const highestRiskEntry = report.entries.reduce((highest, item) =>
+          (item.risk_score || 0) > (highest.risk_score || 0) ? item : highest);
+        return {
+          ...report,
+          summary: report.entries.map(item => item.type).join(", "),
+          source: [...new Set(report.entries.map(item => item.source))].join(", "),
+          severity: highestRiskEntry?.severity || "low",
+          risk: Math.max(...report.entries.map(item => item.risk_score || 0)),
+        };
+      });
     }, [status.sources]);
 
     const filteredReports = reports.filter(report => {
       const haystack = `${report.address} ${report.summary} ${report.source}`.toLowerCase();
       return (!search || haystack.includes(String(search).toLowerCase()))
         && (!source || report.entries.some(item => item.source === source))
-        && (!severity || report.entries.some(item => item.severity === severity))
+        && (!severity || report.severity === severity)
         && (!address || String(report.address).toLowerCase().includes(String(address).toLowerCase()));
     }).sort((left, right) => {
       const leftValue = left[sortKey] ?? "";
@@ -307,14 +390,26 @@
             `${sourceProgress[title] || 0}% okundu`)));
 
       const filterControls = h("div", { className: "event-filters" },
-        h("input", { placeholder: "Arama", value: search, onChange: event => setSearch(event.target.value) }),
-        h("select", { value: source, onChange: event => setSource(event.target.value) },
+        h("input", { placeholder: "Arama", value: search, onChange: event => {
+          setPageNumber(1);
+          setSearch(event.target.value);
+        } }),
+        h("select", { value: source, onChange: event => {
+          setPageNumber(1);
+          setSource(event.target.value);
+        } },
           h("option", { value: "" }, "Tüm log türleri"),
           ...status.source_titles.map(title => h("option", { key: title, value: title }, title))),
-        h("select", { value: severity, onChange: event => setSeverity(event.target.value) },
+        h("select", { value: severity, onChange: event => {
+          setPageNumber(1);
+          setSeverity(event.target.value);
+        } },
           h("option", { value: "" }, "Tüm önemler"),
           ...["critical", "high", "medium", "low"].map(value => h("option", { key: value, value }, value))),
-        h("input", { placeholder: "Adres", value: address, onChange: event => setAddress(event.target.value) }));
+        h("input", { placeholder: "Adres", value: address, onChange: event => {
+          setPageNumber(1);
+          setAddress(event.target.value);
+        } }));
 
       const table = h("div", { className: "table-scroll" },
         h("table", { className: "report-table" },

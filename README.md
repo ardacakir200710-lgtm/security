@@ -25,6 +25,8 @@ güvenilir kaynak loglarından model bellekte eğitilir.
 - Android BGL OPENSSH WINDOWS LINUX APACHE HDFS 7 log kaynakları
 - MITRE ATT&CK teknik eşleme ve saldırı tipi görüntüleme
 - Risk puanı: olay şiddeti, tekrar sayısı, kaynağın güvenilirliği ve IP geçmişi
+- Log risk etiketleri uygulamaya özgüdür (CVSS güvenlik açıklarını puanlar): 0-29 düşük, 30-59 orta, 60-79 yüksek, 80-100 kritik
+- Brute-force detayında en yoğun 5 dakikalık aralıkların grafiği ve açılabilir aktivite tablosu
 - Alert/incident oluşturma, atama, durum ve not yönetimi
 - Audit log: ban, incident, feedback ve model işlemleri
 - Banlı IP listeleme ve kaldırma

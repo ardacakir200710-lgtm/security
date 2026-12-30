@@ -4,15 +4,17 @@ import json
 import logging
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
 from fastapi.testclient import TestClient
 
 import config
+from detector import Detector
 import web.app as web_app
 from config import LOG_FILES
-from web.analysis import AnalysisRunner
+from web.analysis import AnalysisRunner, build_security_report
 from web.bans import BanStore
 from web.events import EventBroker
 
@@ -111,6 +113,70 @@ class AnalysisTests(TemporaryDirectoryTest):
         self.assertEqual((result["parsed"], result["unmatched"]), (6, 1))
         self.assertEqual(result["security_report"][0]["type"], "BRUTE_FORCE")
         self.assertEqual(events[-1], "analysis_complete")
+
+    def test_security_report_shows_top_five_minute_brute_force_intervals(self):
+        logs = [
+            {
+                "event": event,
+                "service": "ssh",
+                "ip": "1.2.3.4",
+                "remote_host": None,
+                "timestamp": timestamp,
+                "repeat": repeat,
+                "username": f"user-{timestamp.minute}",
+                "level": "WARNING",
+                "message": "Failed password",
+            }
+            for timestamp, repeat, event in (
+                (datetime(2026, 1, 1, 10, 2), 5, "authentication_failure"),
+                (datetime(2026, 1, 1, 10, 7), 10, "failed_login"),
+                (datetime(2026, 1, 1, 10, 12), 15, "failed_login"),
+                (datetime(2026, 1, 1, 10, 17), 20, "failed_login"),
+                (datetime(2026, 1, 1, 10, 22), 25, "failed_login"),
+                (datetime(2026, 1, 1, 10, 27), 7, "failed_login"),
+                (datetime(2026, 1, 1, 10, 57), 200, "failed_login"),
+            )
+        ]
+        detector = Detector()
+        for log in logs:
+            detector.analyze(log)
+        report, = build_security_report("SSH", logs, detector)
+
+        self.assertEqual(report["count"], 282)
+        self.assertEqual(report["severity"], "critical")
+        self.assertEqual(len(report["activities"]), 7)
+        self.assertEqual(report["activities"][0], {
+            "timestamp": "2026-01-01 10:02:00",
+            "username": "user-2",
+            "attempts": 5,
+            "message": "Failed password",
+        })
+        self.assertEqual(report["attempts_by_interval"], [
+            {"interval": "2026-01-01 10:55 - 10:59", "count": 200},
+            {"interval": "2026-01-01 10:20 - 10:24", "count": 25},
+            {"interval": "2026-01-01 10:15 - 10:19", "count": 20},
+            {"interval": "2026-01-01 10:10 - 10:14", "count": 15},
+            {"interval": "2026-01-01 10:05 - 10:09", "count": 10},
+        ])
+
+    def test_risk_score_controls_severity_instead_of_warning_level(self):
+        log = {
+            "event": "http_unauthorized",
+            "service": "apache",
+            "ip": "198.51.100.10",
+            "remote_host": None,
+            "timestamp": datetime(2026, 1, 1, 10, 0),
+            "repeat": 30,
+            "username": None,
+            "level": "WARNING",
+            "message": "HTTP unauthorized",
+        }
+        detector = Detector()
+        detector.analyze(log)
+        report, = build_security_report("Apache", [log], detector)
+
+        self.assertEqual(report["risk_score"], 67)
+        self.assertEqual(report["severity"], "high")
 
     def test_every_public_brute_force_ip_is_recommended(self):
         status, _ = self.run_analysis({title: LOG_FILES[title] for title in ("OpenSSH", "Linux")})
