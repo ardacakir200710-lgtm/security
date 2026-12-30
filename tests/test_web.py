@@ -1,0 +1,161 @@
+# API, ban listesi, analiz akışı ve canlı olay yayınının testleri.
+import asyncio
+import json
+import logging
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+import config
+import web.app as web_app
+from config import LOG_FILES
+from web.analysis import AnalysisRunner
+from web.bans import BanStore
+from web.events import EventBroker
+
+
+# Her teste silinecek bir geçici klasör verir ve beklenen hata loglarını susturur.
+class TemporaryDirectoryTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+
+
+class ApiTests(TemporaryDirectoryTest):
+    def setUp(self):
+        super().setUp()
+        # Testler gerçek data/bans.json yerine geçici bir ban listesi kullanır.
+        patcher = mock.patch.object(web_app, "ban_store", BanStore(self.directory / "bans.json"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = TestClient(web_app.app, base_url="http://127.0.0.1")
+
+    def test_ban_lifecycle(self):
+        self.assertEqual(self.client.post("/api/bans/1.2.3.4").status_code, 200)
+        self.assertEqual(self.client.get("/api/bans").json()["count"], 1)
+        self.assertEqual(self.client.delete("/api/bans/1.2.3.4").status_code, 200)
+        self.assertEqual(self.client.delete("/api/bans/1.2.3.4").status_code, 404)
+
+    def test_rejected_addresses(self):
+        for ip in ("abc", "127.0.0.1", "0.0.0.0", "::1"):
+            self.assertEqual(self.client.post(f"/api/bans/{ip}").status_code, 400, ip)
+
+    def test_cross_origin_write_is_rejected(self):
+        for origin in ("http://evil.example", "null"):
+            self.assertEqual(self.client.post("/api/bans/1.2.3.4", headers={"Origin": origin}).status_code, 403)
+        response = self.client.post("/api/bans/1.2.3.4", headers={"Origin": "http://127.0.0.1"})
+        self.assertEqual(response.status_code, 200)
+
+    def test_unknown_host_is_rejected(self):
+        self.assertEqual(self.client.get("/api/status", headers={"Host": "evil.example"}).status_code, 400)
+
+    def test_optional_password(self):
+        with mock.patch.object(config, "PANEL_PASSWORD", "gizli-ş"):
+            self.assertEqual(self.client.get("/").status_code, 401)
+            self.assertEqual(self.client.get("/", auth=("a", "yanlış")).status_code, 401)
+            self.assertEqual(self.client.get("/", auth=("a".encode(), "gizli-ş".encode())).status_code, 200)
+
+    def test_second_analysis_is_rejected(self):
+        self.assertTrue(web_app.runner.try_start())
+        try:
+            self.assertEqual(self.client.post("/api/analyze").status_code, 409)
+        finally:
+            web_app.runner._lock.release()
+
+
+class BanStoreTests(TemporaryDirectoryTest):
+    def test_persists(self):
+        path = self.directory / "bans.json"
+        BanStore(path).add("1.2.3.4", "neden")
+        self.assertEqual([item["ip"] for item in BanStore(path).list()], ["1.2.3.4"])
+
+    def test_damaged_file_is_backed_up(self):
+        for index, content in enumerate(('{"yarım', "[1]", '{"1.1.1.1": {"ip": "1.1.1.1"}}')):
+            path = self.directory / f"bans{index}.json"
+            path.write_text(content, encoding="utf-8")
+            self.assertEqual(BanStore(path).list(), [])
+            backup, = self.directory.glob(f"{path.name}.bozuk-*")
+            self.assertEqual(backup.read_text(encoding="utf-8"), content)
+
+
+# Olayları tarayıcıya göndermek yerine listeye yazan sahte yayıncı.
+class RecordingBroker:
+    def __init__(self):
+        self.events = []
+
+    def publish(self, event_type, **data):
+        self.events.append((event_type, data))
+
+
+class AnalysisTests(TemporaryDirectoryTest):
+    def run_analysis(self, log_files):
+        broker = RecordingBroker()
+        runner = AnalysisRunner(log_files, broker, self.directory / "model.joblib")
+        self.assertTrue(runner.try_start())
+        runner.run()
+        self.assertFalse(runner.status()["running"])
+        return runner.status(), [event_type for event_type, _ in broker.events]
+
+    def test_invalid_date_does_not_stop_analysis(self):
+        path = self.directory / "ssh.log"
+        good = "".join(f"Dec 10 10:00:0{i} h sshd[1]: Failed password for root from 1.2.3.4 port 22 ssh2\n" for i in range(6))
+        path.write_text(good + "Feb 31 10:00:00 h sshd[1]: x\n", encoding="utf-8")
+        status, events = self.run_analysis({"SSH": ("ssh", path)})
+        result = status["sources"]["SSH"]
+        self.assertEqual((result["parsed"], result["unmatched"]), (6, 1))
+        self.assertEqual(result["security_report"][0]["type"], "BRUTE_FORCE")
+        self.assertEqual(events[-1], "analysis_complete")
+
+    def test_every_public_brute_force_ip_is_recommended(self):
+        status, _ = self.run_analysis({title: LOG_FILES[title] for title in ("OpenSSH", "Linux")})
+        for result in status["sources"].values():
+            attackers = {item["ip"] for item in result["security_report"] if item["type"] == "BRUTE_FORCE" and item["ip"]}
+            confirmed = {item["ip"] for item in result["ban_recommendations"] if item["confirmed"]}
+            self.assertTrue(attackers)
+            self.assertEqual(attackers, confirmed)
+
+    def test_missing_source_does_not_stop_others(self):
+        status, events = self.run_analysis({"Yok": ("ssh", self.directory / "yok.log"), "Apache": LOG_FILES["Apache"]})
+        self.assertEqual((list(status["errors"]), list(status["sources"])), (["Yok"], ["Apache"]))
+        self.assertEqual(events[-1], "analysis_complete")
+
+    def test_fatal_error_is_published(self):
+        status, events = self.run_analysis({"Yok": ("ssh", self.directory / "yok.log")})
+        self.assertTrue(status["analysis_error"])
+        self.assertEqual(events[-1], "analysis_error")
+
+
+class EventBrokerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_every_client_receives_every_event(self):
+        broker = EventBroker()
+        streams = [broker.stream(), broker.stream()]
+        for stream in streams:
+            await anext(stream)
+        await asyncio.to_thread(broker.publish, "bir")
+        broker.publish("iki")
+        for stream in streams:
+            received = [json.loads((await anext(stream)).removeprefix("data: "))["type"] for _ in range(2)]
+            self.assertEqual(received, ["bir", "iki"])
+            await stream.aclose()
+        self.assertEqual(broker._subscribers, set())
+
+    async def test_slow_client_is_resynced(self):
+        with mock.patch("web.events.SUBSCRIBER_QUEUE_SIZE", 2):
+            broker = EventBroker()
+            stream = broker.stream()
+            await anext(stream)
+            for _ in range(3):
+                broker.publish("olay")
+            await asyncio.sleep(0)
+            self.assertIn("resync", await anext(stream))
+            await stream.aclose()
+
+
+if __name__ == "__main__":
+    unittest.main()

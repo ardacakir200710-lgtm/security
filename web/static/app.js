@@ -1,36 +1,73 @@
-const SOURCES = ["OpenSSH", "Apache", "Linux", "HDFS", "Windows"];
+// Panelin tarayıcıda çalışan kodu. state: kaynak adı -> son analiz sonucu.
 const state = {};
+const sourceCards = new Map();
+let renderedReports = [];
+// Kayıtlı banlar; bunlar tekrar önerilmez.
+let bannedIps = new Set();
+let drawerReturnFocus = null;
+
+// Sık kullanılan HTML öğeleri; "#ad", index.html içindeki id="ad" öğesini bulur.
 const elements = {
   sourceCards: document.querySelector("#sourceCards"),
   eventRows: document.querySelector("#eventRows"),
+  eventCount: document.querySelector("#eventCount"),
   banList: document.querySelector("#banList"),
+  recommendationList: document.querySelector("#recommendationList"),
   toast: document.querySelector("#toast"),
   run: document.querySelector("#runAnalysis"),
+  analysisStatus: document.querySelector("#analysisStatus"),
   drawer: document.querySelector("#drawerBackdrop"),
+  drawerTitle: document.querySelector("#drawerTitle"),
+  drawerSubtitle: document.querySelector("#drawerSubtitle"),
+  drawerBody: document.querySelector("#drawerBody"),
+  closeDrawer: document.querySelector("#closeDrawer"),
+  metricSources: document.querySelector("#metricSources"),
+  metricParsed: document.querySelector("#metricParsed"),
+  metricSuspicious: document.querySelector("#metricSuspicious"),
+  metricAnomalies: document.querySelector("#metricAnomalies"),
+  metricBans: document.querySelector("#metricBans"),
 };
 
-SOURCES.forEach(title => {
-  elements.sourceCards.insertAdjacentHTML("beforeend", `
-    <article class="source-card">
-      <div class="source-head">
-        <strong>${title}</strong><span class="badge" id="badge-${title}">BEKLİYOR</span>
-      </div>
-      <div class="progress"><i id="bar-${title}"></i></div>
-      <div class="source-stats">
-        <div><small>Satır</small><strong id="line-${title}">0</strong></div>
-        <div><small>Şüpheli</small><strong id="sus-${title}">0</strong></div>
-        <div><small>ML</small><strong id="ml-${title}">0</strong></div>
-      </div>
-    </article>
-  `);
-});
+// Sunucudan gelen olay adlarının ekranda gösterilecek Türkçe karşılıkları.
+const ATTACK_LABELS = {
+  BRUTE_FORCE: "Brute-force",
+  forbidden_access: "Yasak erişim",
+  failed_login: "Başarısız giriş",
+  invalid_user: "Geçersiz kullanıcı",
+  possible_break_in: "Olası sızma girişimi",
+  pam_authentication_failures: "PAM kimlik doğrulama hatası",
+  hdfs_exception: "HDFS hatası",
+  http_unauthorized: "Yetkisiz HTTP isteği",
+  http_internal_error: "HTTP sunucu hatası",
+  http_unavailable: "HTTP hizmet dışı",
+  process_crash: "İşlem çökmesi",
+  out_of_memory: "Bellek yetersizliği",
+  windows_failure: "Windows başarısız işlemi",
+  windows_error: "Windows hatası",
+  windows_access_denied: "Windows erişim reddi",
+  windows_audit_failure: "Windows denetim hatası",
+};
 
+/* ---------- Yardımcılar ---------- */
+
+// Log mesajlarını saldırgan yazabilir. Özel karakterler çevrilmezse mesajın içindeki
+// HTML/JavaScript panelde çalışırdı (XSS).
 function escapeHtml(value) {
-  return String(value ?? "-").replace(/[&<>\"']/g, character => ({
+  return String(value ?? "-").replace(/[&<>"']/g, character => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   })[character]);
 }
 
+function formatNumber(value) {
+  return Number(value || 0).toLocaleString("tr-TR");
+}
+
+// Listedeki her öğeden bir sayı alıp toplar.
+function sumBy(items, getValue) {
+  return items.reduce((sum, item) => sum + Number(getValue(item) || 0), 0);
+}
+
+// Sağ altta kısa süre görünen bildirim.
 function showToast(message) {
   elements.toast.textContent = message;
   elements.toast.classList.add("show");
@@ -38,159 +75,393 @@ function showToast(message) {
   showToast.timer = setTimeout(() => elements.toast.classList.remove("show"), 3200);
 }
 
-function renderSource(title, result) {
+// Sunucuya istek atar, JSON yanıtı döndürür; hata kodu gelirse Error fırlatır.
+async function request(url, options) {
+  const response = await fetch(url, options);
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = typeof body?.detail === "string" ? body.detail : `Sunucu ${response.status} yanıtı verdi`;
+    throw new Error(detail);
+  }
+  return body;
+}
+
+/* ---------- Log kaynakları ---------- */
+
+// Kaynak kartları sunucudan gelen listeye göre bir kez oluşturulur.
+function createSourceCards(titles) {
+  if (sourceCards.size) return;
+  elements.metricSources.textContent = formatNumber(titles.length);
+  titles.forEach(title => {
+    const card = document.createElement("article");
+    card.className = "source-card";
+    card.innerHTML = `
+      <div class="source-head">
+        <strong>${escapeHtml(title)}</strong><span class="badge" data-field="badge"></span>
+      </div>
+      <div class="progress"><i data-field="bar"></i></div>
+      <div class="source-stats">
+        <div><small>Satır</small><strong data-field="lines"></strong></div>
+        <div><small>Şüpheli</small><strong data-field="suspicious"></strong></div>
+        <div><small>ML</small><strong data-field="anomalies"></strong></div>
+      </div>`;
+    elements.sourceCards.append(card);
+    const field = name => card.querySelector(`[data-field="${name}"]`);
+    sourceCards.set(title, {
+      badge: field("badge"), bar: field("bar"), lines: field("lines"),
+      suspicious: field("suspicious"), anomalies: field("anomalies"),
+    });
+    updateCard(title, {});
+  });
+}
+
+// Kartın alanlarını yazar; verilmeyen değerler varsayılana (0, "BEKLİYOR") döner.
+function updateCard(title, { badge = "BEKLİYOR", percent = 0, lines = 0, suspicious = 0, anomalies = 0 }) {
+  const card = sourceCards.get(title);
+  if (!card) return;
+  card.badge.textContent = badge;
+  card.bar.style.width = `${percent}%`;
+  card.lines.textContent = formatNumber(lines);
+  card.suspicious.textContent = formatNumber(suspicious);
+  card.anomalies.textContent = formatNumber(anomalies);
+}
+
+// Tamamlanan kaynağın sonucunu saklar ve kartını günceller.
+function setSourceResult(title, result) {
   state[title] = result;
-  document.querySelector(`#badge-${title}`).textContent = "TAMAMLANDI";
-  document.querySelector(`#bar-${title}`).style.width = "100%";
-  document.querySelector(`#line-${title}`).textContent = result.parsed.toLocaleString("tr-TR");
-  document.querySelector(`#sus-${title}`).textContent = Object.values(result.suspicious)
-    .reduce((sum, count) => sum + count, 0).toLocaleString("tr-TR");
-  document.querySelector(`#ml-${title}`).textContent = result.ml_anomaly_count.toLocaleString("tr-TR");
-  updateTotals();
+  updateCard(title, {
+    badge: "TAMAMLANDI",
+    percent: 100,
+    lines: result.parsed,
+    suspicious: sumBy(result.security_report, item => item.count),
+    anomalies: result.ml_anomaly_count,
+  });
+}
+
+function resetSources() {
+  Object.keys(state).forEach(title => delete state[title]);
+  sourceCards.forEach((_, title) => updateCard(title, {}));
+}
+
+// Üstteki toplamları, olay tablosunu ve ML önerilerini state'ten yeniden çizer.
+function renderResults() {
+  const results = Object.values(state);
+  const uniqueIps = new Set(results.flatMap(result => result.security_report.map(item => item.ip).filter(Boolean)));
+  elements.metricParsed.textContent = formatNumber(sumBy(results, result => result.parsed));
+  elements.metricSuspicious.textContent = formatNumber(uniqueIps.size);
+  elements.metricAnomalies.textContent = formatNumber(sumBy(results, result => result.ml_anomaly_count));
   renderEvents();
   renderRecommendations();
 }
 
-function updateTotals() {
-  const results = Object.values(state);
-  document.querySelector("#metricParsed").textContent = results
-    .reduce((sum, result) => sum + (result.parsed || 0), 0).toLocaleString("tr-TR");
-  document.querySelector("#metricSuspicious").textContent = results
-    .reduce((sum, result) => sum + Object.values(result.suspicious || {})
-      .reduce((inner, count) => inner + count, 0), 0).toLocaleString("tr-TR");
-  document.querySelector("#metricAnomalies").textContent = results
-    .reduce((sum, result) => sum + (result.ml_anomaly_count || 0), 0).toLocaleString("tr-TR");
+/* ---------- Şüpheli davranışlar ---------- */
+
+function attackLabel(type) {
+  return ATTACK_LABELS[type] || String(type).replaceAll("_", " ");
 }
 
+function countText(type, count) {
+  return `${formatNumber(count)} ${type === "BRUTE_FORCE" ? "başarısız giriş" : "olay"}`;
+}
+
+function attackSummary(item) {
+  const text = countText(item.type, item.count);
+  return item.type === "BRUTE_FORCE"
+    ? `${text} (${item.window_seconds} sn içinde en fazla ${item.attempts_in_window})`
+    : text;
+}
+
+// Aynı adrese ait bulguları tek raporda toplar; en son görülen en üsttedir.
+function buildReports() {
+  const reports = new Map();
+  Object.values(state).flatMap(result => result.security_report).forEach(item => {
+    const address = item.ip || item.remote_host;
+    const key = address || [item.source, item.type].join("|");
+    if (!reports.has(key)) {
+      reports.set(key, { ip: item.ip, address: address || "Adres belirtilmedi", entries: [], latest: "" });
+    }
+    const report = reports.get(key);
+    report.entries.push(item);
+    if (item.timestamp > report.latest) report.latest = item.timestamp;
+  });
+  return [...reports.values()].sort((left, right) => right.latest.localeCompare(left.latest));
+}
+
+// Raporları tablo satırlarına çevirir. data-report-index, tıklanan satırı rapora bağlar.
 function renderEvents() {
-  const details = Object.values(state)
-    .flatMap(result => result.suspicious_details || [])
-    .sort((left, right) => String(right.timestamp).localeCompare(String(left.timestamp)));
-  document.querySelector("#eventCount").textContent = `${details.length} OLAY`;
-  elements.eventRows.innerHTML = details.length
-    ? details.map(item => `
-      <tr tabindex="0" data-event='${JSON.stringify(item).replaceAll("'", "&#39;")}'>
-        <td>${escapeHtml(item.timestamp)}</td>
-        <td>${escapeHtml(item.source)}</td>
-        <td class="event-name">${escapeHtml(item.event)}</td>
-        <td class="ip">${escapeHtml(item.ip)}</td>
-        <td>${escapeHtml(item.username)}</td>
-        <td>${escapeHtml(item.port)}</td>
-      </tr>`).join("")
-    : '<tr><td colspan="6" class="empty">Şüpheli davranış bulunamadı</td></tr>';
+  renderedReports = buildReports();
+  elements.eventCount.textContent = `${renderedReports.length} RAPOR`;
+  if (!renderedReports.length) {
+    elements.eventRows.innerHTML = '<tr class="empty-row"><td colspan="4" class="empty">Şüpheli davranış bulunamadı</td></tr>';
+    return;
+  }
+  const recommendations = getRecommendations();
+  elements.eventRows.innerHTML = renderedReports.map((report, index) => {
+    const totals = new Map();
+    report.entries.forEach(item => totals.set(item.type, (totals.get(item.type) || 0) + item.count));
+    const summary = [...totals].map(([type, count]) => `${attackLabel(type)}: ${countText(type, count)}`).join(" • ");
+    const sources = [...new Set(report.entries.map(item => item.source))].join(", ");
+    return `
+      <tr tabindex="0" data-report-index="${index}">
+        <td class="ip">${escapeHtml(report.address)}${recommendations.has(report.ip) ? '<span class="recommend-tag">BAN ÖNERİLİYOR</span>' : ""}</td>
+        <td class="event-name report-summary">${escapeHtml(summary)}</td>
+        <td>${escapeHtml(sources)}</td>
+        <td>${escapeHtml(report.latest)}</td>
+      </tr>`;
+  }).join("");
 }
 
+/* ---------- Banlar ---------- */
+
+// Tüm kaynakların önerilerini IP başına birleştirir; zaten banlı IP'ler çıkarılır.
+function getRecommendations() {
+  const byIp = new Map();
+  Object.values(state).flatMap(result => result.ban_recommendations).forEach(item => {
+    if (bannedIps.has(item.ip)) return;
+    const current = byIp.get(item.ip) || { ip: item.ip, confirmed: false, score: 0, reasons: [] };
+    byIp.set(item.ip, {
+      ip: item.ip,
+      confirmed: current.confirmed || item.confirmed,
+      score: Math.max(current.score, item.score),
+      reasons: [...current.reasons, ...item.reasons],
+    });
+  });
+  return byIp;
+}
+
+// Önerileri nedenleriyle listeler: önce kesin kural bulguları, sonra ML skoru yüksek olanlar.
 function renderRecommendations() {
-  document.querySelectorAll(".ml-recommendation").forEach(node => node.remove());
-  const recommendations = Object.values(state)
-    .flatMap(result => result.ban_recommendations || [])
-    .sort((left, right) => right.score - left.score);
-  if (!recommendations.length) return;
-  elements.banList.insertAdjacentHTML("afterbegin", `
-    <div class="recommendation ml-recommendation">
-      ML ban önerileri: ${recommendations.slice(0, 5).map(item =>
-        `<strong class="ip">${escapeHtml(item.ip)}</strong> (%${Math.round(item.score * 100)} ${escapeHtml(item.confidence)})`
-      ).join(", ")}
-    </div>
-  `);
-}
-
-async function loadBans() {
-  const result = await (await fetch("/api/bans")).json();
-  document.querySelector("#metricBans").textContent = result.count.toLocaleString("tr-TR");
-  elements.banList.innerHTML = result.count
-    ? result.items.map(item => `
+  const items = [...getRecommendations().values()]
+    .sort((left, right) => right.confirmed - left.confirmed || right.score - left.score);
+  elements.recommendationList.innerHTML = items.length
+    ? `<h3>Ban önerileri (${formatNumber(items.length)})</h3>` + items.map(item => `
       <div class="ban-row">
         <div>
           <strong class="ip">${escapeHtml(item.ip)}</strong>
-          <button class="button button-danger" data-unban="${escapeHtml(item.ip)}">Kaldır</button>
+          <button class="button button-danger" data-ban-ip="${escapeHtml(item.ip)}">Banla</button>
         </div>
-        <small>${escapeHtml(item.reason)} • ${escapeHtml(item.banned_at)}</small>
+        <small>${item.reasons.map(escapeHtml).join(" • ")}</small>
       </div>`).join("")
-    : '<div class="empty">Aktif uygulama banı yok</div>';
-  renderRecommendations();
+    : "";
+}
+
+// Ban listesini sunucudan alıp çizer.
+async function loadBans() {
+  try {
+    const result = await request("/api/bans");
+    bannedIps = new Set(result.items.map(item => item.ip));
+    elements.metricBans.textContent = formatNumber(result.count);
+    elements.banList.innerHTML = result.count
+      ? result.items.map(item => `
+        <div class="ban-row">
+          <div>
+            <strong class="ip">${escapeHtml(item.ip)}</strong>
+            <button class="button button-danger" data-unban="${escapeHtml(item.ip)}">Kaldır</button>
+          </div>
+          <small>${escapeHtml(item.reason)} • ${escapeHtml(new Date(item.banned_at).toLocaleString("tr-TR"))}</small>
+        </div>`).join("")
+      : '<div class="empty">Kayıtlı ban yok</div>';
+    renderEvents();
+    renderRecommendations();
+  } catch (error) {
+    showToast(`Banlar yüklenemedi: ${error.message}`);
+  }
 }
 
 async function unban(ip) {
-  const result = await (await fetch(`/api/bans/${encodeURIComponent(ip)}`, { method: "DELETE" })).json();
-  showToast(result.accepted ? "Ban kaldırıldı" : "Ban bulunamadı");
-  loadBans();
+  try {
+    await request(`/api/bans/${encodeURIComponent(ip)}`, { method: "DELETE" });
+    showToast("Ban kaldırıldı");
+  } catch (error) {
+    showToast(`Ban kaldırılamadı: ${error.message}`);
+  }
+  await loadBans();
 }
 
 async function ban(ip, reason) {
-  const result = await (await fetch(`/api/bans/${encodeURIComponent(ip)}?reason=${encodeURIComponent(reason)}`, { method: "POST" })).json();
-  showToast(result.accepted ? "IP banlandı" : "Ban işlemi başarısız");
-  closeDrawer();
-  loadBans();
+  try {
+    await request(`/api/bans/${encodeURIComponent(ip)}?reason=${encodeURIComponent(reason)}`, { method: "POST" });
+    showToast("IP ban listesine eklendi");
+    closeDrawer();
+  } catch (error) {
+    showToast(`Ban eklenemedi: ${error.message}`);
+  }
+  await loadBans();
 }
 
-function openDrawer(item) {
-  document.querySelector("#drawerTitle").textContent = `${item.event || "Olay"} • ${item.ip || "IP yok"}`;
-  document.querySelector("#drawerSubtitle").textContent = `${item.source || "-"} / Log satırı ${item.line || "-"}`;
-  document.querySelector("#drawerBody").innerHTML = `
-    <div class="detail-grid">
-      ${[
-        ["Kaynak", item.source], ["Servis", item.service], ["IP Adresi", item.ip],
-        ["Zaman", item.timestamp], ["Kullanıcı", item.username], ["Port", item.port],
-      ].map(([label, value]) => `<div class="detail"><small>${label}</small><strong>${escapeHtml(value)}</strong></div>`).join("")}
-    </div>
-    <div class="message">${escapeHtml(item.message)}</div>
-    ${item.ip ? `<div class="recommendation">Bu olay kural tabanlı şüphelidir.<br><button class="button button-danger" data-ban-ip="${escapeHtml(item.ip)}" data-ban-event="${escapeHtml(item.event)}" style="margin-top:9px">Bu IP'yi Banla</button></div>` : ""}
-  `;
+/* ---------- Detay çekmecesi ---------- */
+
+// Sağdan açılan detay panelini seçilen raporla doldurur.
+function openDrawer(report) {
+  const sourceCount = new Set(report.entries.map(entry => entry.source)).size;
+  elements.drawerTitle.textContent = `Güvenlik özeti • ${report.address}`;
+  elements.drawerSubtitle.textContent = `${report.entries.length} bulgu, ${sourceCount} kaynak`;
+  const details = report.entries.map(entry => {
+    const fields = [
+      ["Kaynak", entry.source], ["Servis", entry.service],
+      ["Olay özeti", attackSummary(entry)], ["Son bulgu", entry.timestamp],
+    ].map(([label, value]) => `<div class="detail"><small>${label}</small><strong>${escapeHtml(value)}</strong></div>`);
+    return `
+      <article class="report-detail">
+        <strong>${escapeHtml(attackLabel(entry.type))}</strong>
+        <div class="detail-grid">${fields.join("")}</div>
+        ${entry.message ? `<div class="message">${escapeHtml(entry.message)}</div>` : ""}
+      </article>`;
+  }).join("");
+  const reasons = getRecommendations().get(report.ip)?.reasons || [];
+  const reasonList = reasons.length
+    ? `<strong>Ban önerilme nedenleri</strong><ul class="reason-list">${reasons.map(reason => `<li>${escapeHtml(reason)}</li>`).join("")}</ul><br>`
+    : "";
+  const action = bannedIps.has(report.ip)
+    ? "Bu IP zaten ban listesinde."
+    : report.ip
+    ? `${reasonList}Bu IP'yi ban listesine eklemek için:<br><button class="button button-danger ban-action" data-ban-ip="${escapeHtml(report.ip)}">Bu IP'yi Banla</button>`
+    : "IP bilgisi bulunmadığından bu bulgu için ban uygulanamaz.";
+  elements.drawerBody.innerHTML = `
+    <div class="report-details">${details}</div>
+    <div class="recommendation">${action}</div>`;
+  // Panel kapanınca klavye odağı eski yerine dönebilsin diye saklanır.
+  drawerReturnFocus = document.activeElement;
   elements.drawer.classList.add("open");
   elements.drawer.setAttribute("aria-hidden", "false");
+  elements.closeDrawer.focus();
 }
 
 function closeDrawer() {
+  if (!elements.drawer.classList.contains("open")) return;
   elements.drawer.classList.remove("open");
+  drawerReturnFocus?.focus();
   elements.drawer.setAttribute("aria-hidden", "true");
 }
 
-document.querySelector("#refreshBans").addEventListener("click", loadBans);
-document.querySelector("#closeDrawer").addEventListener("click", closeDrawer);
+/* ---------- Analiz durumu ---------- */
+
+// Analiz sürerken düğmeyi kilitler ve durum etiketini yazar.
+function setRunning(running, label) {
+  elements.run.disabled = running;
+  elements.analysisStatus.textContent = label;
+}
+
+function markSourceError(title) {
+  updateCard(title, { badge: "HATA" });
+}
+
+// Sunucudaki güncel durumu baştan yükler.
+async function loadStatus() {
+  try {
+    const status = await request("/api/status");
+    createSourceCards(status.source_titles);
+    resetSources();
+    Object.entries(status.sources).forEach(([title, result]) => setSourceResult(title, result));
+    Object.keys(status.errors).forEach(markSourceError);
+    renderResults();
+    const label = status.running ? "ANALİZ"
+      : status.analysis_error ? "HATA"
+      : Object.keys(status.errors).length ? "KISMİ HATA"
+      : Object.keys(status.sources).length ? "GÜNCEL"
+      : "BEKLİYOR";
+    setRunning(status.running, label);
+  } catch (error) {
+    showToast(`Sonuçlar yüklenemedi: ${error.message}`);
+  }
+}
+
+// Canlı akıştan gelen her olay türü için çalışacak fonksiyon.
+const streamHandlers = {
+  analysis_start() {
+    resetSources();
+    renderResults();
+    setRunning(true, "ANALİZ");
+  },
+  progress(data) {
+    updateCard(data.title, { badge: "ANALİZ", percent: data.percent, lines: data.parsed });
+  },
+  source_complete(data) {
+    setSourceResult(data.title, data.result);
+    renderResults();
+  },
+  source_error(data) {
+    markSourceError(data.title);
+    showToast(`${data.title} kaynağı analiz edilemedi: ${data.error}`);
+  },
+  async analysis_complete() {
+    await loadStatus();
+    showToast(elements.analysisStatus.textContent === "GÜNCEL"
+      ? "Tüm kaynaklar tamamlandı" : "Bazı kaynaklar analiz edilemedi");
+  },
+  analysis_error(data) {
+    setRunning(false, "HATA");
+    showToast(`Analiz tamamlanamadı: ${data.error}`);
+  },
+  resync: loadStatus,
+};
+
+// EventSource bağlantı koparsa kendiliğinden yeniden bağlanır.
+function connectStream() {
+  const stream = new EventSource("/api/events");
+  // Kopma sırasında kaçan olaylar için her (yeniden) bağlantıda durum baştan yüklenir.
+  stream.onopen = loadStatus;
+  stream.onmessage = event => {
+    const data = JSON.parse(event.data);
+    streamHandlers[data.type]?.(data);
+  };
+  stream.onerror = () => showToast("Canlı bağlantı koptu, yeniden deneniyor");
+}
+
+/* ---------- Olay dinleyicileri ---------- */
+
+// Dinleyiciler satırlara değil kapsayıcı öğeye eklenir; içerik yeniden çizilse de çalışırlar.
+function openReportFromEvent(event) {
+  const row = event.target.closest("[data-report-index]");
+  if (row) openDrawer(renderedReports[Number(row.dataset.reportIndex)]);
+}
+
+elements.eventRows.addEventListener("click", openReportFromEvent);
+elements.eventRows.addEventListener("keydown", event => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  event.preventDefault();
+  openReportFromEvent(event);
+});
+elements.banList.addEventListener("click", event => {
+  const button = event.target.closest("[data-unban]");
+  if (button) unban(button.dataset.unban);
+});
+elements.drawerBody.addEventListener("click", event => {
+  const button = event.target.closest("[data-ban-ip]");
+  if (button) ban(button.dataset.banIp, "Manuel SOC banı: güvenlik raporu");
+});
+elements.recommendationList.addEventListener("click", event => {
+  const button = event.target.closest("[data-ban-ip]");
+  if (!button) return;
+  const reasons = getRecommendations().get(button.dataset.banIp)?.reasons || [];
+  // Sunucu en fazla 200 karakterlik neden kabul eder.
+  ban(button.dataset.banIp, `Öneri: ${reasons.join(" • ")}`.slice(0, 200));
+});
+elements.closeDrawer.addEventListener("click", closeDrawer);
 elements.drawer.addEventListener("click", event => {
   if (event.target === elements.drawer) closeDrawer();
 });
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") closeDrawer();
+});
+document.querySelector("#refreshBans").addEventListener("click", loadBans);
 document.querySelectorAll("[data-scroll]").forEach(button => {
-  button.addEventListener("click", () => document.querySelector(`#${button.dataset.scroll}`).scrollIntoView({ behavior: "smooth" }));
-});
-elements.eventRows.addEventListener("click", event => {
-  const row = event.target.closest("[data-event]");
-  if (row) openDrawer(JSON.parse(row.dataset.event));
-});
-elements.eventRows.addEventListener("keydown", event => {
-  if (event.key === "Enter") {
-    const row = event.target.closest("[data-event]");
-    if (row) openDrawer(JSON.parse(row.dataset.event));
-  }
-});
-elements.banList.addEventListener("click", event => {
-  const unbanButton = event.target.closest("[data-unban]");
-  if (unbanButton) unban(unbanButton.dataset.unban);
-  const banButton = event.target.closest("[data-ban-ip]");
-  if (banButton) ban(banButton.dataset.banIp, `Manuel SOC banı: ${banButton.dataset.banEvent}`);
+  button.addEventListener("click", () => {
+    document.querySelector(`#${button.dataset.scroll}`).scrollIntoView({ behavior: "smooth" });
+  });
 });
 elements.run.addEventListener("click", async () => {
   elements.run.disabled = true;
-  const result = await (await fetch("/api/analyze", { method: "POST" })).json();
-  showToast(result.accepted ? "Analiz başlatıldı" : result.message);
+  try {
+    await request("/api/analyze", { method: "POST" });
+    showToast("Analiz başlatıldı");
+  } catch (error) {
+    showToast(`Analiz başlatılamadı: ${error.message}`);
+    await loadStatus();
+    if (elements.analysisStatus.textContent !== "ANALİZ") elements.run.disabled = false;
+  }
 });
 
-const stream = new EventSource("/api/events");
-stream.onopen = () => showToast("Canlı bağlantı aktif");
-stream.onmessage = event => {
-  const data = JSON.parse(event.data);
-  if (data.type === "progress") {
-    document.querySelector(`#badge-${data.title}`).textContent = "ANALİZ";
-    document.querySelector(`#bar-${data.title}`).style.width = `${data.line / data.total * 100}%`;
-    document.querySelector(`#line-${data.title}`).textContent = data.parsed.toLocaleString("tr-TR");
-  } else if (data.type === "source_complete") {
-    renderSource(data.title, data.result);
-  } else if (data.type === "analysis_complete") {
-    elements.run.disabled = false;
-    document.querySelector("#analysisStatus").textContent = "GÜNCEL";
-    showToast("Tüm kaynaklar tamamlandı");
-  }
-};
-
+// Sayfa açılınca canlı bağlantı kurulur ve banlar yüklenir.
+connectStream();
 loadBans();

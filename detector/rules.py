@@ -1,29 +1,18 @@
+"""Ayrıştırılmış log kayıtları üzerinde çalışan kural tabanlı tespitler."""
+
 from bisect import bisect_left, bisect_right, insort
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
-from ipaddress import ip_address
-from typing import Any, Iterable, List, Mapping, Optional
+from typing import Any, Mapping, Optional
 
-attempts = defaultdict(list)
-flagged_ips = set()
-total_counts = defaultdict(int)
-service_counts = defaultdict(int)
-level_counts = defaultdict(int)
-event_counts = defaultdict(int)
-forbidden_counts = defaultdict(int)
-forbidden_ips = set()
-alarm_records = []
-
+# Aynı adresten 60 saniye içinde 5 başarısız giriş brute-force sayılır.
 THRESHOLD = 5
 TIME_WINDOW = timedelta(seconds=60)
-FAILED_EVENTS = {
-    "failed_login",
-    "authentication_failure",
-    "authentication failure",
-    "failed_authentication",
-    "login_failed",
-}
-ALERT_EVENTS = {
+
+# Brute-force sayımına giren başarısız girişler.
+FAILED_EVENTS = frozenset({"failed_login", "authentication_failure"})
+# Tek başına raporlanan diğer şüpheli olaylar.
+ALERT_EVENTS = frozenset({
     "forbidden_access",
     "hdfs_exception",
     "http_unauthorized",
@@ -31,144 +20,81 @@ ALERT_EVENTS = {
     "http_unavailable",
     "invalid_user",
     "pam_authentication_failures",
+    "possible_break_in",
     "process_crash",
     "out_of_memory",
     "windows_failure",
     "windows_error",
     "windows_access_denied",
     "windows_audit_failure",
-    "windows_operation_failed",
-}
+})
 
 
-def reset_analysis_state() -> None:
-    """Analiz sırasında biriken sayaçları, IP kümelerini ve alarmları sıfırlar."""
-    attempts.clear()
-    flagged_ips.clear()
-    total_counts.clear()
-    service_counts.clear()
-    level_counts.clear()
-    event_counts.clear()
-    forbidden_counts.clear()
-    forbidden_ips.clear()
-    alarm_records.clear()
+def is_suspicious(event: Optional[str]) -> bool:
+    return event in FAILED_EVENTS or event in ALERT_EVENTS
 
 
-def _normalize_ip(ip: object) -> Optional[str]:
-    """IPv4/IPv6 adresini standart metne çevirir; geçersiz girdide None döndürür."""
-    if not isinstance(ip, str) or not ip.strip():
-        return None
-    try:
-        return str(ip_address(ip.strip()))
-    except ValueError:
-        return None
-
-
-def _normalize_timestamp(timestamp: datetime) -> datetime:
+def _to_naive_utc(timestamp: datetime) -> datetime:
     """Zaman damgasını UTC'ye alıp saat dilimi bilgisini kaldırır."""
+    # Saat dilimi bilgisi olan ve olmayan tarihler Python'da karşılaştırılamaz;
+    # bu yüzden hepsi aynı biçime getirilir.
     if timestamp.tzinfo is None:
         return timestamp
     return timestamp.astimezone(timezone.utc).replace(tzinfo=None)
 
 
-def detect_brute_force(service, ip, event, timestamp) -> bool:
-    """Başarisiz girişleri 60 saniyelik pencerede sayip eşik aşimini bir kez bildirir."""
-    normalized_event = event.strip().casefold() if isinstance(event, str) else ""
-    normalized_ip = _normalize_ip(ip)
-    if (
-        normalized_event not in FAILED_EVENTS
-        or not isinstance(service, str)
-        or not service.strip()
-        or normalized_ip is None
-        or not isinstance(timestamp, datetime)
-    ):
-        return False
+class Detector:
+    """Tek bir analiz çalışmasının sayaçlarını ve brute-force alarmlarını tutar."""
 
-    normalized_timestamp = _normalize_timestamp(timestamp)
-    key = (service.strip(), normalized_ip)
-    insort(attempts[key], normalized_timestamp)
+    def __init__(self, threshold: int = THRESHOLD, window: timedelta = TIME_WINDOW):
+        self.threshold = threshold
+        self.window = window
+        # Counter, olmayan anahtar için 0 döndüren bir sayaç sözlüğüdür.
+        self.level_counts = Counter()
+        self.event_counts = Counter()
+        # (servis, kaynak) -> alarm; kaynak bir IP ya da DNS adıdır.
+        self.brute_force_alarms = {}
+        # (servis, kaynak) -> son denemelerin zamana göre sıralı listesi.
+        self._attempts = defaultdict(list)
 
-    # Pencere dışındaki eski girişleri silerek sayımı yalnızca son 60 saniyede tut.
-    cutoff = normalized_timestamp - TIME_WINDOW
-    old_attempt_count = bisect_left(attempts[key], cutoff)
-    if old_attempt_count:
-        del attempts[key][:old_attempt_count]
+    def analyze(self, log: Mapping[str, Any]) -> None:
+        """Bir log kaydını sayaçlara ve tespit kurallarına aktarır."""
+        level, event = log.get("level"), log.get("event")
+        if level:
+            self.level_counts[level] += 1
+        if not event:
+            return
+        # "message repeated 5 times" satırı tek satır olsa da 5 olay sayılır.
+        repeat = log.get("repeat", 1)
+        self.event_counts[event] += repeat
 
-    # sliding window kodu - mantigini anlamadim.
-    window_start_index = bisect_left(attempts[key], normalized_timestamp - TIME_WINDOW)
-    window_end_index = bisect_right(attempts[key], normalized_timestamp)
-    window_attempts = attempts[key][window_start_index:window_end_index]
-    total_counts[key] += 1
+        # IP yoksa alan adı kullanılır; ikisi de yoksa denemeleri kime yazacağımız bilinmez.
+        source = log.get("ip") or log.get("remote_host")
+        if event in FAILED_EVENTS and source:
+            self._record_failed_login(log["service"], source, log["timestamp"], repeat)
 
+    def _record_failed_login(self, service: str, source: str, timestamp: datetime, repeat: int) -> None:
+        """Kayan pencere: her denemede, o ana kadarki son 60 saniyenin denemelerini sayar."""
+        key = (service, source)
+        timestamp = _to_naive_utc(timestamp)
+        attempts = self._attempts[key]
+        for _ in range(repeat):
+            # insort, listeyi sıralı tutarak ekler.
+            insort(attempts, timestamp)
 
-    if len(window_attempts) < THRESHOLD or key in flagged_ips:
-        return False
+        # Pencereden çıkan denemeler silinir; listede kalanların hepsi pencere
+        # başlangıcından sonradır. Satırlar sırasız gelebileceği için bu
+        # denemeden daha yeni olanlar sayıma katılmaz.
+        del attempts[:bisect_left(attempts, timestamp - self.window)]
+        count = bisect_right(attempts, timestamp)
+        if count < self.threshold:
+            return
 
-    # eger yukaridaki kosul saglanmadiysa demekki bruteforce girisimi olmus olabilir.
-    flagged_ips.add(key)
-
-    alarm_records.append({
-        "type": "BRUTE_FORCE",
-        "severity": "critical",
-        "service": key[0],
-        "ip": key[1],
-        "attempts": len(window_attempts),
-        "timestamp": normalized_timestamp.isoformat(sep=" "),
-    })
-    return True
-
-
-def detect_forbidden_access(
-    service: str,
-    ip: Optional[str],
-    event: str,
-    timestamp: datetime,
-    message: str,
-) -> None:
-    """Yasak erişim sayacını artırır ve aynı servis/IP için ilk alarmı kaydeder."""
-    if event != "forbidden_access" or not ip:
-        return
-    key = (service, ip)
-    forbidden_counts[key] += 1
-    if key not in forbidden_ips:
-        forbidden_ips.add(key)
-        alarm_records.append({
-            "type": "FORBIDDEN_ACCESS",
-            "severity": "high",
-            "service": service,
-            "ip": ip,
-            "timestamp": timestamp.isoformat(sep=" "),
-            "message": message,
+        # setdefault: bu adres için alarm yoksa oluşturur, varsa mevcut olanı döndürür.
+        alarm = self.brute_force_alarms.setdefault(key, {
+            "severity": "critical",
+            "first_seen": timestamp,
+            "attempts": 0,
         })
-
-
-def analyze(log: Mapping[str, Any]) -> None:
-    """Tek bir ayrıştırılmış log kaydını sayaçlara ve tespit kurallarına aktarır."""
-    if not log:
-        return
-    service = log.get("service")
-    ip = log.get("ip")
-    event = log.get("event")
-    level = log.get("level")
-    timestamp = log.get("timestamp")
-    message = log.get("message", "")
-    if not service or not isinstance(timestamp, datetime):
-        return
-    service_counts[service] += 1
-    if level:
-        level_counts[(service, level.upper())] += 1
-    if not event:
-        return
-    event_normalized = event.lower()
-    event_counts[(service, event_normalized)] += 1
-    detect_brute_force(service, ip, event_normalized, timestamp)
-    detect_forbidden_access(service, ip, event_normalized, timestamp, message)
-
-
-def analyze_many(logs: Iterable[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
-    """Kayıtları sırayla analiz eder; analyze() None döndürdüğü için liste boş kalır."""
-    results = []
-    for log in logs:
-        if analyze(log) is not None:
-            results.append(log)
-    return results
+        # Alarmda, pencerede görülen en yüksek deneme sayısı tutulur.
+        alarm["attempts"] = max(alarm["attempts"], count)

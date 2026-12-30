@@ -1,2 +1,6 @@
 __pycache__/
 *.py[cod]
+
+# Çalışırken üretilen dosyalar
+data/models/
+data/bans.json.*
