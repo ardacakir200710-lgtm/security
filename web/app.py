@@ -43,11 +43,72 @@ def event_payload(event_type, **data):
     return json.dumps({"type": event_type, **data}, ensure_ascii=False)
 
 
+def build_security_report(source, parsed_logs):
+    brute_force_alarms = {
+        (alarm["service"], alarm["ip"]): alarm
+        for alarm in detector.alarm_records
+        if alarm["type"] == "BRUTE_FORCE"
+    }
+    grouped_events = {}
+    for _, parsed in parsed_logs:
+        event = parsed.get("event")
+        if event not in detector.FAILED_EVENTS and event not in detector.ALERT_EVENTS:
+            continue
+
+        service = parsed.get("service")
+        ip = parsed.get("ip")
+        event_type = "failed_login" if event in detector.FAILED_EVENTS else event
+        key = (service, ip, event_type)
+        item = grouped_events.setdefault(key, {
+            "service": service,
+            "ip": ip,
+            "event": event_type,
+            "count": 0,
+            "timestamp": None,
+            "message": "",
+            "username": None,
+            "port": None,
+            "level": None,
+        })
+        item["count"] += 1
+        timestamp = parsed.get("timestamp")
+        if timestamp and (item["timestamp"] is None or timestamp > item["timestamp"]):
+            item["timestamp"] = timestamp
+            item["message"] = parsed.get("message", "")
+            item["username"] = parsed.get("username")
+            item["port"] = parsed.get("port")
+            item["level"] = parsed.get("level")
+
+    report = []
+    for (service, ip, event), item in grouped_events.items():
+        alarm = brute_force_alarms.get((service, ip)) if event == "failed_login" else None
+        report_type = (
+            "BRUTE_FORCE" if alarm else
+            "FORBIDDEN_ACCESS" if event == "forbidden_access" else
+            event
+        )
+        item.update({
+            "type": report_type,
+            "severity": alarm["severity"] if alarm else {
+                "CRITICAL": "critical",
+                "FATAL": "critical",
+                "ERROR": "high",
+                "WARNING": "medium",
+            }.get(item["level"], "high" if event == "forbidden_access" else "medium"),
+            "source": source,
+            "timestamp": item["timestamp"].isoformat(sep=" ") if item["timestamp"] else None,
+        })
+        if alarm:
+            item["attempts_in_window"] = alarm["attempts"]
+            item["window_seconds"] = detector.rules.TIME_WINDOW.total_seconds()
+        report.append(item)
+    return report
+
+
 def analyze_source(title, service_type, path, ml_model):
     detector.reset_analysis_state()
     parsed_count = unmatched_count = 0
     parsed_logs = []
-    suspicious_details = []
     event_queue.put(event_payload("source_start", title=title))
     try:
         with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
@@ -61,19 +122,6 @@ def analyze_source(title, service_type, path, ml_model):
                     parsed_count += 1
                     detector.analyze(parsed)
                     parsed_logs.append((line_number, parsed))
-                    event_name = str(parsed.get("event") or "unknown")
-                    if event_name in detector.FAILED_EVENTS or event_name in detector.ALERT_EVENTS:
-                        suspicious_details.append({
-                            "line": line_number,
-                            "timestamp": parsed.get("timestamp").isoformat() if parsed.get("timestamp") else None,
-                            "service": service_type,
-                            "source": title,
-                            "event": event_name,
-                            "ip": parsed.get("ip"),
-                            "username": parsed.get("username"),
-                            "port": parsed.get("port"),
-                            "message": parsed.get("message"),
-                        })
                 if line_number % 25 == 0 or line_number == total:
                     event_queue.put(event_payload("progress", title=title, line=line_number, total=total, parsed=parsed_count))
     except OSError as exc:
@@ -100,6 +148,7 @@ def analyze_source(title, service_type, path, ml_model):
 
     events = {event: count for (service, event), count in sorted(detector.event_counts.items()) if service == service_type}
     suspicious = {event: count for event, count in events.items() if event in detector.FAILED_EVENTS or event in detector.ALERT_EVENTS}
+    security_report = build_security_report(title, parsed_logs)
     result = {
         "title": title,
         "parsed": parsed_count,
@@ -108,8 +157,8 @@ def analyze_source(title, service_type, path, ml_model):
         "error": detector.level_counts.get((service_type, "ERROR"), 0),
         "events": events,
         "suspicious": suspicious,
-        "suspicious_details": suspicious_details,
-        "alarm_count": len(detector.flagged_ips),
+        "security_report": security_report,
+        "alarm_count": len(security_report),
         "ml_anomalies": ml_anomalies[:50],
         "ml_anomaly_count": len(ml_anomalies),
         "ban_recommendations": [item for item in ml_anomalies if item["ban_recommended"]][:20],

@@ -143,15 +143,17 @@ def detect_forbidden_access(
 
 
 def analyze(log: Mapping[str, Any]) -> None:
-    """Tek bir ayrıştırılmış log kaydını sayaçlara ve tespit kurallarına aktarır."""
+    """Tek bir ayriştirilmiş log kaydini sayaçlara ve tespit kurallarina aktarir."""
     if not log:
         return
+    #degerleri dict ten aliyoruz
     service = log.get("service")
     ip = log.get("ip")
     event = log.get("event")
     level = log.get("level")
     timestamp = log.get("timestamp")
     message = log.get("message", "")
+
     if not service or not isinstance(timestamp, datetime):
         return
     service_counts[service] += 1
@@ -159,15 +161,26 @@ def analyze(log: Mapping[str, Any]) -> None:
         level_counts[(service, level.upper())] += 1
     if not event:
         return
+    
     event_normalized = event.lower()
     event_counts[(service, event_normalized)] += 1
+
+    # Tespit kurallarını çağırıyoruz
     detect_brute_force(service, ip, event_normalized, timestamp)
     detect_forbidden_access(service, ip, event_normalized, timestamp, message)
 
 
+#parametre olarak iterable bir log listesi alıyor ve her 
+# bir log kaydını analyze fonksiyonuna gönderiyor. analyze fonksiyonu 
+# None döndürdüğü için, analyze fonksiyonundan None olmayan 
+# log kayıtlarını results listesine ekliyor ve sonunda bu listeyi döndürüyor.
 def analyze_many(logs: Iterable[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
     """Kayıtları sırayla analiz eder; analyze() None döndürdüğü için liste boş kalır."""
     results = []
+    # analyze fornksiyonu kendi içinde kural fonksiyonlarını çağırıyor ve eğer 
+    # tetiklenirse return ediyorlar dolayisi ile analyze fonksiyonu deger döndürüyor.
+    # eğer zaten bu iki yukarıdaki iki fonksiyon döndürmezse None oluyor
+    # burada da bunun kontrolünü yapıyoruz ve None olmayanları results listesine ekliyoruz.
     for log in logs:
         if analyze(log) is not None:
             results.append(log)
