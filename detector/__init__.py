@@ -1,3 +1,4 @@
+# bu dosya sadece import edilen fonksiyonları ve değişkenleri dışa aktarmak için kullanılır.
 from .rules import (
     ALERT_EVENTS,
     FAILED_EVENTS,

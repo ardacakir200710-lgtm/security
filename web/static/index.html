@@ -42,7 +42,7 @@
       <section class="metrics" aria-label="Özet göstergeler">
         <article class="metric"><span>Kaynak</span><strong>5</strong></article>
         <article class="metric"><span>Ayrıştırılan</span><strong id="metricParsed">0</strong></article>
-        <article class="metric"><span>Şüpheli</span><strong id="metricSuspicious">0</strong></article>
+        <article class="metric"><span>Tekil Tehdit IP</span><strong id="metricSuspicious">0</strong></article>
         <article class="metric"><span>ML Anomali</span><strong id="metricAnomalies">0</strong></article>
         <article class="metric"><span>Aktif Ban</span><strong id="metricBans">0</strong></article>
       </section>
@@ -67,12 +67,12 @@
 
       <article class="panel events-panel" id="events">
         <header class="panel-header">
-          <div><h2>Şüpheli Davranışlar</h2><p>Detay görmek için satır seçin</p></div>
-          <span class="badge" id="eventCount">0 OLAY</span>
+          <div><h2>Şüpheli Davranışlar</h2><p>Şüpheli girişler ve güvenlik olayları IP başına özetlenir</p></div>
+          <span class="badge" id="eventCount">0 RAPOR</span>
         </header>
         <div class="table-scroll">
           <table>
-            <thead><tr><th>Zaman</th><th>Kaynak</th><th>Event</th><th>IP</th><th>Kullanıcı</th><th>Port</th></tr></thead>
+            <thead><tr><th>IP</th><th>Tespit özeti</th><th>Kaynaklar</th><th>Son alarm</th></tr></thead>
             <tbody id="eventRows"></tbody>
           </table>
         </div>
