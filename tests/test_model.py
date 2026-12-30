@@ -49,15 +49,11 @@ class ModelTests(unittest.TestCase):
         log = parse_line("ssh", "Dec 10 10:00:00 h sshd[1]: Failed password for root from 1.2.3.4 port 22 ssh2")
         self.assertEqual(LogAnomalyModel().predict_addresses("ssh", [log]), {})
 
-    def test_save_and_load(self):
-        self.assertEqual(LogAnomalyModel(self.path).load().trained_rows, self.model.trained_rows)
-
-    def test_missing_or_damaged_file(self):
-        damaged = Path(self.directory.name) / "damaged.joblib"
-        damaged.write_bytes(b"bozuk")
-        for path in (damaged, damaged.with_name("yok.joblib")):
+    def test_persisted_model_loading_is_disabled(self):
+        for path in (self.path, Path(self.directory.name) / "yok.joblib"):
             with self.assertRaises(ModelLoadError):
                 LogAnomalyModel(path).load()
+
 
 
 if __name__ == "__main__":

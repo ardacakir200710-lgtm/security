@@ -1,16 +1,24 @@
 import asyncio
+import json
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from config import ALLOWED_HOSTS, BANS_FILE, LOG_FILES, STATIC_DIR
+from config import (
+    ALLOWED_HOSTS, AUDIT_FILE, BANS_FILE, FEEDBACK_FILE, INCIDENTS_FILE,
+    LOG_FILES, MODEL_REGISTRY_FILE, STATIC_DIR,
+)
 from ip_utils import is_bannable_ip, normalize_ip
+from ml import LogAnomalyModel
+from parser import parse_line
 
 from .analysis import AnalysisRunner
 from .bans import BanStore
 from .events import EventBroker
+from .incidents import INCIDENT_STATUSES, IncidentStore
+from .ops import AuditStore, FeedbackStore, ModelRegistry
 from .security import protect_panel
 
 # Web sunucusu ve API adresleri. Asıl iş analysis, bans, events ve security modüllerindedir.
@@ -25,6 +33,10 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 broker = EventBroker()
 runner = AnalysisRunner(LOG_FILES, broker)
 ban_store = BanStore(BANS_FILE)
+incident_store = IncidentStore(INCIDENTS_FILE)
+audit_store = AuditStore(AUDIT_FILE)
+feedback_store = FeedbackStore(FEEDBACK_FILE)
+model_registry = ModelRegistry(MODEL_REGISTRY_FILE)
 # asyncio görevleri yalnızca zayıf referansla tutar; bitene kadar burada saklanırlar.
 background_tasks = set()
 
@@ -67,7 +79,9 @@ def ban_ip(ip: str, reason: str = Query("Web panelinden manuel ban", max_length=
     normalized_ip = require_ip(ip)
     if not is_bannable_ip(normalized_ip):
         raise HTTPException(400, "Bu adres banlanamaz")
-    return {"accepted": True, "item": ban_store.add(normalized_ip, reason)}
+    item = ban_store.add(normalized_ip, reason)
+    audit_store.record("panel", "ban", normalized_ip, {"reason": reason})
+    return {"accepted": True, "item": item}
 
 
 @app.delete("/api/bans/{ip}")
@@ -75,7 +89,144 @@ def unban_ip(ip: str):
     normalized_ip = require_ip(ip)
     if not ban_store.remove(normalized_ip):
         raise HTTPException(404, "Ban bulunamadı")
+    audit_store.record("panel", "unban", normalized_ip)
     return {"accepted": True, "ip": normalized_ip}
+
+
+@app.get("/api/audit")
+def audit(limit: int = Query(200, ge=1, le=1000)):
+    return {"count": len(audit_store.items), "items": list(reversed(audit_store.items[-limit:]))}
+
+
+@app.post("/api/feedback")
+def feedback(
+    label: str = Query(...),
+    log_type: str = Query(..., max_length=50),
+    event: str = Query("", max_length=100),
+    message: str = Query("", max_length=5000),
+    address: str = Query("", max_length=100),
+    source: str = Query("", max_length=100),
+):
+    if label not in {"expected", "unexpected"}:
+        raise HTTPException(400, "Etiket expected veya unexpected olmalıdır")
+    item = feedback_store.record(label, log_type, event, message, address, source)
+    audit_store.record("panel", "feedback", item["id"], {"label": label, "event": event})
+    return {"accepted": True, "item": item}
+
+
+@app.get("/api/model/registry")
+def model_registry_status():
+    return {"count": len(model_registry.items), "items": list(reversed(model_registry.items))}
+
+
+@app.get("/api/model/compare")
+def compare_models():
+    items = model_registry.items
+    if len(items) < 2:
+        return {"count": 0, "items": [], "winner": None}
+    candidates = items[-2:]
+    winner = max(candidates, key=lambda item: (
+        item["metrics"].get("precision", 0) + item["metrics"].get("recall", 0)
+        - item["metrics"].get("false_positive_rate", 0)
+    ))
+    return {"count": len(candidates), "items": candidates, "winner": winner["version"]}
+
+
+@app.post("/api/model/register")
+def register_model(version: str = Query(..., max_length=50), precision: float = Query(0),
+                   recall: float = Query(0), false_positive_rate: float = Query(0),
+                   experiment: str = Query("a/b"), notes: str = Query("", max_length=1000)):
+    metrics = {
+        "precision": max(0.0, min(1.0, precision)),
+        "recall": max(0.0, min(1.0, recall)),
+        "false_positive_rate": max(0.0, min(1.0, false_positive_rate)),
+    }
+    item = model_registry.register(version, metrics, {"name": experiment}, notes)
+    audit_store.record("panel", "model_register", version, metrics)
+    return {"accepted": True, "item": item}
+
+
+@app.post("/api/model/feedback-retrain")
+def retrain_from_feedback():
+    model = LogAnomalyModel()
+    model.train_supervised(feedback_store.items)
+    if not model.supervised_models:
+        raise HTTPException(400, "Yeterli ve iki sınıflı human-feedback bulunamadı")
+    for version, metrics in model.last_metrics.items():
+        model_registry.register(f"feedback-{version}", metrics, {"name": "human-feedback"})
+    audit_store.record("panel", "feedback_retrain", "feedback", {"samples": len(feedback_store.items)})
+    return {"accepted": True, "metrics": model.last_metrics}
+
+
+@app.get("/api/model/data-quality")
+def model_data_quality():
+    parsed = []
+    for log_type, path in LOG_FILES.values():
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                parsed.extend(log for log in (parse_line(log_type, line) for line in handle) if log)
+        except OSError:
+            continue
+    midpoint = len(parsed) // 2
+    return {
+        "quality": LogAnomalyModel.quality_metrics(parsed),
+        "drift": LogAnomalyModel.drift_metrics(parsed[:midpoint], parsed[midpoint:]),
+    }
+
+
+@app.get("/api/incidents")
+def incidents():
+    items = incident_store.list()
+    return {"count": len(items), "items": items}
+
+
+@app.post("/api/incidents", status_code=201)
+def create_incident(
+    title: str = Query(..., max_length=200),
+    description: str = Query("", max_length=5000),
+    assignee: str = Query("", max_length=100),
+    severity: str = Query("medium", max_length=20),
+    risk_score: int = Query(0, ge=0, le=100),
+    address: str = Query("", max_length=100),
+    mitre: str = Query("[]", max_length=10000),
+):
+    try:
+        mitre_items = json.loads(mitre)
+    except ValueError:
+        raise HTTPException(400, "Geçersiz MITRE verisi")
+    if not isinstance(mitre_items, list):
+        raise HTTPException(400, "MITRE verisi liste olmalıdır")
+    item = incident_store.create({
+        "title": title,
+        "description": description,
+        "assignee": assignee,
+        "severity": severity,
+        "risk_score": risk_score,
+        "address": address,
+        "mitre": mitre_items,
+    })
+    audit_store.record("panel", "incident_create", item["id"], {"title": item["title"]})
+    return {"accepted": True, "item": item}
+
+
+@app.patch("/api/incidents/{incident_id}")
+def update_incident(incident_id: str, status: str = Query(None), assignee: str = Query(None),
+                    description: str = Query(None), note: str = Query(None)):
+    if status is not None and status not in INCIDENT_STATUSES:
+        raise HTTPException(400, "Geçersiz incident durumu")
+    item = incident_store.update(incident_id, {
+        "status": status,
+        "assignee": assignee,
+        "description": description,
+        "note": note,
+    })
+    if item is None:
+        raise HTTPException(404, "Incident bulunamadı")
+    audit_store.record("panel", "incident_update", incident_id, {
+        "status": item["status"],
+        "assignee": item["assignee"],
+    })
+    return {"accepted": True, "item": item}
 
 
 # SSE: bağlantı açık kalır, sunucu yeni olayları tarayıcıya kendisi gönderir.

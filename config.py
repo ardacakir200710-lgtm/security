@@ -11,6 +11,10 @@ LOG_DIR = DATA_DIR / "logs"
 MODEL_DIR = DATA_DIR / "models"
 STATIC_DIR = BASE_DIR / "web" / "static"
 BANS_FILE = DATA_DIR / "bans.json"
+INCIDENTS_FILE = DATA_DIR / "incidents.json"
+AUDIT_FILE = DATA_DIR / "audit.json"
+FEEDBACK_FILE = DATA_DIR / "feedback.json"
+MODEL_REGISTRY_FILE = DATA_DIR / "model_registry.json"
 
 # Analiz edilecek kaynaklar: "panelde görünen ad": (log türü, dosya yolu).
 # Log türü, parser/parser.py içindeki PARSERS sözlüğünün anahtarıdır.
@@ -20,6 +24,8 @@ LOG_FILES = {
     "Linux": ("linux", LOG_DIR / "Linux_2k.log"),
     "HDFS": ("hdfs", LOG_DIR / "HDFS_2k.log"),
     "Windows": ("windows", LOG_DIR / "Windows_2k.log"),
+    "Android": ("android", LOG_DIR / "Android_2k.log"),
+    "BGL": ("bgl", LOG_DIR / "BGL_2k.log"),
 }
 
 # Syslog satırlarında yıl yazmaz. Yılı bilinen kaynaklar burada belirtilir;

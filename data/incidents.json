@@ -1,0 +1,22 @@
+{
+  "7e4a76bf-eddc-4469-965f-eae551f3f3ef": {
+    "id": "7e4a76bf-eddc-4469-965f-eae551f3f3ef",
+    "title": "Yasak erişim - 61.220.139.68",
+    "description": "Apache: [client 61.220.139.68] Directory index forbidden by rule: /var/www/html/",
+    "status": "open",
+    "assignee": "",
+    "severity": "high",
+    "risk_score": 54,
+    "address": "61.220.139.68",
+    "mitre": [
+      {
+        "id": "T1083",
+        "name": "File and Directory Discovery",
+        "tactic": "Discovery"
+      }
+    ],
+    "notes": [],
+    "created_at": "2026-12-30T12:38:09.093852+03:00",
+    "updated_at": "2026-12-30T12:38:09.093852+03:00"
+  }
+}

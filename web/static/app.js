@@ -11,6 +11,10 @@ const elements = {
   sourceCards: document.querySelector("#sourceCards"),
   eventRows: document.querySelector("#eventRows"),
   eventCount: document.querySelector("#eventCount"),
+  eventSourceFilter: document.querySelector("#eventSourceFilter"),
+  eventStartFilter: document.querySelector("#eventStartFilter"),
+  eventEndFilter: document.querySelector("#eventEndFilter"),
+  clearEventFilters: document.querySelector("#clearEventFilters"),
   banList: document.querySelector("#banList"),
   recommendationList: document.querySelector("#recommendationList"),
   toast: document.querySelector("#toast"),
@@ -26,6 +30,11 @@ const elements = {
   metricSuspicious: document.querySelector("#metricSuspicious"),
   metricAnomalies: document.querySelector("#metricAnomalies"),
   metricBans: document.querySelector("#metricBans"),
+  incidentList: document.querySelector("#incidentList"),
+  refreshIncidents: document.querySelector("#refreshIncidents"),
+  auditList: document.querySelector("#auditList"),
+  modelRegistryList: document.querySelector("#modelRegistryList"),
+  retrainFeedback: document.querySelector("#retrainFeedback"),
 };
 
 // Sunucudan gelen olay adlarının ekranda gösterilecek Türkçe karşılıkları.
@@ -92,6 +101,8 @@ async function request(url, options) {
 function createSourceCards(titles) {
   if (sourceCards.size) return;
   elements.metricSources.textContent = formatNumber(titles.length);
+  elements.eventSourceFilter.innerHTML = '<option value="">Tüm log türleri</option>' +
+    titles.map(title => `<option value="${escapeHtml(title)}">${escapeHtml(title)}</option>`).join("");
   titles.forEach(title => {
     const card = document.createElement("article");
     card.className = "source-card";
@@ -160,6 +171,19 @@ function attackLabel(type) {
   return ATTACK_LABELS[type] || String(type).replaceAll("_", " ");
 }
 
+function riskLabel(score) {
+  if (score >= 80) return "KRİTİK";
+  if (score >= 60) return "YÜKSEK";
+  if (score >= 40) return "ORTA";
+  return "DÜŞÜK";
+}
+
+function mitreHtml(items = []) {
+  return items.length
+    ? items.map(item => `<span class="mitre-tag" title="${escapeHtml(item.tactic)}">${escapeHtml(item.id)} · ${escapeHtml(item.name)}</span>`).join("")
+    : '<span class="muted">MITRE eşleşmesi yok</span>';
+}
+
 function countText(type, count) {
   return `${formatNumber(count)} ${type === "BRUTE_FORCE" ? "başarısız giriş" : "olay"}`;
 }
@@ -174,7 +198,13 @@ function attackSummary(item) {
 // Aynı adrese ait bulguları tek raporda toplar; en son görülen en üsttedir.
 function buildReports() {
   const reports = new Map();
+  const selectedSource = elements.eventSourceFilter.value;
+  const start = elements.eventStartFilter.value.replace("T", " ");
+  const end = elements.eventEndFilter.value.replace("T", " ");
   Object.values(state).flatMap(result => result.security_report).forEach(item => {
+    if (selectedSource && item.source !== selectedSource) return;
+    if (start && item.timestamp < start) return;
+    if (end && item.timestamp > end) return;
     const address = item.ip || item.remote_host;
     const key = address || [item.source, item.type].join("|");
     if (!reports.has(key)) {
@@ -185,6 +215,97 @@ function buildReports() {
     if (item.timestamp > report.latest) report.latest = item.timestamp;
   });
   return [...reports.values()].sort((left, right) => right.latest.localeCompare(left.latest));
+}
+
+async function loadIncidents() {
+    try {
+      const result = await request("/api/incidents");
+      elements.incidentList.innerHTML = result.count
+        ? result.items.map(item => `
+          <article class="incident-card">
+            <div class="incident-head">
+              <strong>${escapeHtml(item.title)}</strong>
+              <span class="risk-badge risk-${riskLabel(item.risk_score).toLowerCase()}">${formatNumber(item.risk_score)} · ${riskLabel(item.risk_score)}</span>
+            </div>
+            <p>${escapeHtml(item.description || "Açıklama yok")}</p>
+            <div class="incident-meta">
+              <span>${escapeHtml(item.address || "Adres yok")}</span>
+              <span>${escapeHtml(item.severity)}</span>
+              <span>${escapeHtml(item.assignee || "Atanmamış")}</span>
+            </div>
+            <div class="mitre-list">${mitreHtml(item.mitre)}</div>
+            <div class="incident-controls">
+              <select data-incident-status="${escapeHtml(item.id)}">
+                ${["open", "investigating", "resolved", "closed"].map(status =>
+                  `<option value="${status}" ${item.status === status ? "selected" : ""}>${status}</option>`).join("")}
+              </select>
+              <input data-incident-assignee="${escapeHtml(item.id)}" value="${escapeHtml(item.assignee)}" placeholder="Sorumlu">
+              <input data-incident-note="${escapeHtml(item.id)}" placeholder="Not ekle">
+              <button class="button" data-save-incident="${escapeHtml(item.id)}">Kaydet</button>
+            </div>
+            ${item.notes?.length ? `<ul class="incident-notes">${item.notes.map(note => `<li>${escapeHtml(note.text)} · ${escapeHtml(note.created_at)}</li>`).join("")}</ul>` : ""}
+          </article>`).join("")
+        : '<div class="empty">Incident bulunamadı</div>';
+    } catch (error) {
+      showToast(`Incidentlar yüklenemedi: ${error.message}`);
+    }
+}
+
+async function createIncident(report) {
+    const mitre = report.entries.flatMap(entry => entry.mitre || []);
+    const params = new URLSearchParams({
+      title: `${attackLabel(report.entries[0]?.type)} - ${report.address}`,
+      description: report.entries.map(entry => `${entry.source}: ${entry.message}`).join("\n").slice(0, 5000),
+      severity: report.entries[0]?.severity || "medium",
+      risk_score: String(Math.max(...report.entries.map(entry => entry.risk_score || 0))),
+      address: report.address,
+      mitre: JSON.stringify(mitre),
+    });
+    try {
+      await request(`/api/incidents?${params}`, { method: "POST" });
+      showToast("Incident oluşturuldu");
+      await loadIncidents();
+    } catch (error) {
+      showToast(`Incident oluşturulamadı: ${error.message}`);
+    }
+}
+
+async function loadAuditAndModels() {
+      try {
+        const [audit, registry] = await Promise.all([request("/api/audit"), request("/api/model/registry")]);
+        elements.auditList.innerHTML = audit.items.length
+          ? audit.items.map(item => `
+            <div class="audit-row"><strong>${escapeHtml(item.actor)}</strong>
+            <span>${escapeHtml(item.action)} → ${escapeHtml(item.target)}</span>
+            <small>${escapeHtml(item.created_at)}</small></div>`).join("")
+          : '<div class="empty">Audit kaydı yok</div>';
+        elements.modelRegistryList.innerHTML = registry.items.length
+          ? registry.items.map(item => `
+            <div class="audit-row"><strong>${escapeHtml(item.version)}</strong>
+            <span>P: ${formatNumber(item.metrics.precision)} · R: ${formatNumber(item.metrics.recall)} · FP: ${formatNumber(item.metrics.false_positive_rate)}</span>
+            <small>${escapeHtml(item.created_at)}</small></div>`).join("")
+          : '<div class="empty">Model kaydı yok</div>';
+      } catch (error) {
+        showToast(`Model/audit verileri yüklenemedi: ${error.message}`);
+      }
+}
+
+async function submitFeedback(label, report) {
+      const entry = report.entries[0];
+      const params = new URLSearchParams({
+        label,
+        log_type: entry.service,
+        event: entry.type,
+        message: entry.message,
+        address: report.address,
+        source: entry.source,
+      });
+      try {
+        await request(`/api/feedback?${params}`, { method: "POST" });
+        showToast(label === "unexpected" ? "Beklenmeyen davranış işaretlendi" : "Beklenen davranış işaretlendi");
+      } catch (error) {
+        showToast(`Geri bildirim kaydedilemedi: ${error.message}`);
+      }
 }
 
 // Raporları tablo satırlarına çevirir. data-report-index, tıklanan satırı rapora bağlar.
@@ -293,6 +414,7 @@ async function ban(ip, reason) {
 
 // Sağdan açılan detay panelini seçilen raporla doldurur.
 function openDrawer(report) {
+  elements.drawer.dataset.reportIndex = String(renderedReports.indexOf(report));
   const sourceCount = new Set(report.entries.map(entry => entry.source)).size;
   elements.drawerTitle.textContent = `Güvenlik özeti • ${report.address}`;
   elements.drawerSubtitle.textContent = `${report.entries.length} bulgu, ${sourceCount} kaynak`;
@@ -300,11 +422,13 @@ function openDrawer(report) {
     const fields = [
       ["Kaynak", entry.source], ["Servis", entry.service],
       ["Olay özeti", attackSummary(entry)], ["Son bulgu", entry.timestamp],
+      ["Risk puanı", `${entry.risk_score || 0} / 100 (${riskLabel(entry.risk_score || 0)})`],
     ].map(([label, value]) => `<div class="detail"><small>${label}</small><strong>${escapeHtml(value)}</strong></div>`);
     return `
       <article class="report-detail">
         <strong>${escapeHtml(attackLabel(entry.type))}</strong>
         <div class="detail-grid">${fields.join("")}</div>
+        <div class="mitre-list">${mitreHtml(entry.mitre)}</div>
         ${entry.message ? `<div class="message">${escapeHtml(entry.message)}</div>` : ""}
       </article>`;
   }).join("");
@@ -317,9 +441,12 @@ function openDrawer(report) {
     : report.ip
     ? `${reasonList}Bu IP'yi ban listesine eklemek için:<br><button class="button button-danger ban-action" data-ban-ip="${escapeHtml(report.ip)}">Bu IP'yi Banla</button>`
     : "IP bilgisi bulunmadığından bu bulgu için ban uygulanamaz.";
+  const incidentAction = `<br><button class="button incident-action" data-create-incident="${encodeURIComponent(report.address)}">Incident Oluştur</button>
+    <button class="button" data-feedback="unexpected">Beklenmeyen</button>
+    <button class="button" data-feedback="expected">Beklenen</button>`;
   elements.drawerBody.innerHTML = `
     <div class="report-details">${details}</div>
-    <div class="recommendation">${action}</div>`;
+    <div class="recommendation">${action}${incidentAction}</div>`;
   // Panel kapanınca klavye odağı eski yerine dönebilsin diye saklanır.
   drawerReturnFocus = document.activeElement;
   elements.drawer.classList.add("open");
@@ -422,6 +549,15 @@ elements.eventRows.addEventListener("keydown", event => {
   event.preventDefault();
   openReportFromEvent(event);
 });
+elements.eventSourceFilter.addEventListener("change", renderEvents);
+elements.eventStartFilter.addEventListener("change", renderEvents);
+elements.eventEndFilter.addEventListener("change", renderEvents);
+elements.clearEventFilters.addEventListener("click", () => {
+  elements.eventSourceFilter.value = "";
+  elements.eventStartFilter.value = "";
+  elements.eventEndFilter.value = "";
+  renderEvents();
+});
 elements.banList.addEventListener("click", event => {
   const button = event.target.closest("[data-unban]");
   if (button) unban(button.dataset.unban);
@@ -429,6 +565,10 @@ elements.banList.addEventListener("click", event => {
 elements.drawerBody.addEventListener("click", event => {
   const button = event.target.closest("[data-ban-ip]");
   if (button) ban(button.dataset.banIp, "Manuel SOC banı: güvenlik raporu");
+  const incidentButton = event.target.closest("[data-create-incident]");
+  if (incidentButton) createIncident(renderedReports[Number(elements.drawer.dataset.reportIndex)]);
+  const feedbackButton = event.target.closest("[data-feedback]");
+  if (feedbackButton) submitFeedback(feedbackButton.dataset.feedback, renderedReports[Number(elements.drawer.dataset.reportIndex)]);
 });
 elements.recommendationList.addEventListener("click", event => {
   const button = event.target.closest("[data-ban-ip]");
@@ -436,6 +576,33 @@ elements.recommendationList.addEventListener("click", event => {
   const reasons = getRecommendations().get(button.dataset.banIp)?.reasons || [];
   // Sunucu en fazla 200 karakterlik neden kabul eder.
   ban(button.dataset.banIp, `Öneri: ${reasons.join(" • ")}`.slice(0, 200));
+});
+elements.incidentList.addEventListener("click", async event => {
+  const button = event.target.closest("[data-save-incident]");
+  if (!button) return;
+  const incidentId = button.dataset.saveIncident;
+  const status = document.querySelector(`[data-incident-status="${CSS.escape(incidentId)}"]`).value;
+  const assignee = document.querySelector(`[data-incident-assignee="${CSS.escape(incidentId)}"]`).value;
+  const note = document.querySelector(`[data-incident-note="${CSS.escape(incidentId)}"]`).value;
+  const params = new URLSearchParams({ status, assignee });
+  if (note) params.set("note", note);
+  try {
+    await request(`/api/incidents/${encodeURIComponent(incidentId)}?${params}`, { method: "PATCH" });
+    showToast("Incident güncellendi");
+    await loadIncidents();
+  } catch (error) {
+    showToast(`Incident güncellenemedi: ${error.message}`);
+  }
+});
+elements.refreshIncidents.addEventListener("click", loadIncidents);
+elements.retrainFeedback.addEventListener("click", async () => {
+  try {
+    const result = await request("/api/model/feedback-retrain", { method: "POST" });
+    showToast(`Human-feedback modeli eğitildi: ${Object.keys(result.metrics).length} log türü`);
+    await loadAuditAndModels();
+  } catch (error) {
+    showToast(`Yeniden eğitim başarısız: ${error.message}`);
+  }
 });
 elements.closeDrawer.addEventListener("click", closeDrawer);
 elements.drawer.addEventListener("click", event => {
@@ -447,7 +614,24 @@ document.addEventListener("keydown", event => {
 document.querySelector("#refreshBans").addEventListener("click", loadBans);
 document.querySelectorAll("[data-scroll]").forEach(button => {
   button.addEventListener("click", () => {
-    document.querySelector(`#${button.dataset.scroll}`).scrollIntoView({ behavior: "smooth" });
+    const target = document.querySelector(`#${button.dataset.scroll}`);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth" });
+    }
+  });
+});
+document.querySelectorAll("[data-page]").forEach(button => {
+  button.addEventListener("click", () => {
+    const pageId = button.dataset.page;
+    document.querySelectorAll("main").forEach(page => {
+      page.hidden = page.id !== pageId;
+    });
+    document.querySelectorAll(".nav-item").forEach(item => item.classList.remove("active"));
+    button.classList.add("active");
+    if (pageId === "incidents") loadIncidents();
+    if (pageId === "audit") loadAuditAndModels();
+    if (pageId === "models") loadAuditAndModels();
+    window.scrollTo({ top: 0, behavior: "smooth" });
   });
 });
 elements.run.addEventListener("click", async () => {
@@ -465,3 +649,5 @@ elements.run.addEventListener("click", async () => {
 // Sayfa açılınca canlı bağlantı kurulur ve banlar yüklenir.
 connectStream();
 loadBans();
+loadIncidents();
+loadAuditAndModels();

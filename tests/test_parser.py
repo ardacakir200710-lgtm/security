@@ -116,5 +116,26 @@ class OtherSourceTests(unittest.TestCase):
         self.assertIsNone(parse_line("yok", "x"))
 
 
+class AndroidAndBglTests(unittest.TestCase):
+    def test_android(self):
+        log = parse_line("android", "03-17 16:13:38.811  1702  2395 E WindowManager: fatal exception")
+        self.assertEqual(
+            (log["service"], log["timestamp"], log["level"], log["event"], log["component"]),
+            ("android", datetime(log["timestamp"].year, 3, 17, 16, 13, 38, 811000), "ERROR", "android_error", "WindowManager"),
+        )
+
+    def test_bgl(self):
+        log = parse_line(
+            "bgl",
+            "- 1117838570 2005.06.03 R02-M1-N0-C:J12-U11 "
+            "2005-06-03-15.42.50.675872 R02-M1-N0-C:J12-U11 RAS KERNEL INFO "
+            "instruction cache parity error corrected",
+        )
+        self.assertEqual(
+            (log["service"], log["timestamp"], log["level"], log["event"], log["component"]),
+            ("bgl", datetime(2005, 6, 3, 15, 42, 50, 675872), "INFO", "bgl_hardware_event", "RAS KERNEL"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

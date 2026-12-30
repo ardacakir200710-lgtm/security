@@ -1,7 +1,13 @@
 # Sentinel SOC
 
-SSH, Apache, Linux, HDFS ve Windows loglarını ayrıştıran, kural tabanlı tespit ile
-makine öğrenmesini birleştiren yerel bir güvenlik paneli.
+OpenSSH, Apache, Linux, HDFS, Windows, Android ve BlueGene/L (BGL) loglarını
+ayrıştıran; kural tabanlı tespit, MITRE ATT&CK eşleme ve makine öğrenmesini
+birleştiren React tabanlı yerel güvenlik operasyon paneli.
+
+## Geliştiriciler
+
+- Arda Muhammed Çakır
+- Ömür Kerem Yeşildağ
 
 ## Kurulum ve çalıştırma
 
@@ -10,8 +16,27 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Panel: http://127.0.0.1:8080. ML modeli ilk analizde otomatik eğitilir ve
-`data/models/` altına kaydedilir (git'e eklenmez).
+Panel: http://127.0.0.1:8080. ML modeli ilk analizde otomatik eğitilir.
+Kalıcı pickle/joblib model yükleme güvenlik nedeniyle kullanılmaz; analizlerde
+güvenilir kaynak loglarından model bellekte eğitilir.
+
+## Özellikler
+
+- Android BGL OPENSSH WINDOWS LINUX APACHE HDFS 7 log kaynakları
+- MITRE ATT&CK teknik eşleme ve saldırı tipi görüntüleme
+- Risk puanı: olay şiddeti, tekrar sayısı, kaynağın güvenilirliği ve IP geçmişi
+- Alert/incident oluşturma, atama, durum ve not yönetimi
+- Audit log: ban, incident, feedback ve model işlemleri
+- Banlı IP listeleme ve kaldırma
+- Human-feedback ile supervised model yeniden eğitimi
+- Precision, Recall ve false-positive ölçümü
+- Model sürümü, kayıtları ve A/B karşılaştırma API'leri
+- Model drift ve veri kalitesi ölçümü
+- React arayüzünde karanlık/açık tema
+- Şüpheli davranışlar için arama, kaynak, önem, adres ve tarih filtreleri
+- Sıralama, sayfalama, tablo kolon özelleştirme
+- Zaman serisi, kaynak, önem ve risk grafiklerinin genel görünümü
+- Şüpheli davranış satırlarından ortada açılan, animasyonlu detay paneli
 
 ## Yapı
 
@@ -20,8 +45,9 @@ Panel: http://127.0.0.1:8080. ML modeli ilk analizde otomatik eğitilir ve
 | `config.py` | Log kaynakları ve ayarlar |
 | `parser/` | Log satırlarını ortak biçime çevirir |
 | `detector/` | Brute-force ve şüpheli olay kuralları |
-| `ml/` | Nadir satırları ve olağandışı IP'leri bulan IsolationForest modelleri |
-| `web/` | FastAPI sunucusu ve panel |
+| `detector/mitre.py` | Olay türlerini MITRE ATT&CK teknikleriyle eşler |
+| `ml/` | IsolationForest ile nadir satır/IP analizi ve supervised model |
+| `web/` | FastAPI API'leri, React paneli, incident, audit ve ban yönetimi |
 | `tests/` | Otomatik testler |
 
 ## Sık kullanılanlar
@@ -29,6 +55,13 @@ Panel: http://127.0.0.1:8080. ML modeli ilk analizde otomatik eğitilir ve
 - **Testler:** `pip install -r requirements-dev.txt`, ardından `python -m unittest`
 - **Modeli yeniden eğitme:** `python -m ml` (sonra sunucuyu yeniden başlatın) veya
   `POST /api/analyze?retrain=true`. Log dosyaları ya da ayrıştırıcı değişince gerekir.
+- **Human-feedback eğitimi:** `POST /api/model/feedback-retrain`
+- **Model karşılaştırması:** `GET /api/model/compare`
+- **Model veri kalitesi/drift:** `GET /api/model/data-quality`
+- **Ban yönetimi:** `GET /api/bans`, `POST /api/bans/{ip}`, `DELETE /api/bans/{ip}`
+- **Incident yönetimi:** `GET /api/incidents`, `POST /api/incidents`,
+  `PATCH /api/incidents/{id}`
+- **Audit kayıtları:** `GET /api/audit`
 - **Yeni log kaynağı:** `config.py` içindeki `LOG_FILES` listesine ekleyin. Satırlarında
   yıl yazmayan ve yılı bilinen loglar için `LOG_YEARS` değerini de girin.
 
@@ -47,3 +80,4 @@ Kural bulguları listede önce gelir. İç ağ adresleri ve alan adları öneril
 - `SENTINEL_PASSWORD` ortam değişkeni tanımlanırsa panel parola ister. HTTP Basic
   parolayı şifrelemez; paneli ağa açacaksanız önüne HTTPS koyun.
 - Farklı bir alan adıyla erişim için `SENTINEL_ALLOWED_HOSTS` değerini virgülle ayırarak girin.
+- Kalıcı model dosyası pickle/joblib olarak yüklenmez; keyfi kod çalıştırma riski önlenir.

@@ -2,7 +2,7 @@
 import unittest
 from datetime import datetime, timedelta
 
-from detector import Detector
+from detector import Detector, detect_attack
 
 START = datetime(2026, 1, 1)
 KEY = ("ssh", "1.2.3.4")
@@ -46,6 +46,31 @@ class BruteForceTests(unittest.TestCase):
     def test_hostname_source(self):
         logs = (failed_login(i, ip=None, remote_host="evil.example") for i in range(5))
         self.assertIn(("ssh", "evil.example"), self.analyze(*logs))
+
+
+class AttackDetectionTests(unittest.TestCase):
+    def test_every_supported_log_type_has_an_attack_detector(self):
+        cases = (
+            ("ssh", "failed_login", "credential_attack"),
+            ("apache", "forbidden_access", "unauthorized_access"),
+            ("linux", "sudo_command", "privilege_escalation"),
+            ("hdfs", "hdfs_exception", "distributed_service_disruption"),
+            ("windows", "windows_access_denied", "unauthorized_access"),
+            ("android", "android_fatal", "application_disruption"),
+            ("bgl", "bgl_hardware_event", "hardware_integrity_attack"),
+        )
+        for service, event, expected in cases:
+            with self.subTest(service=service):
+                log = {"service": service, "event": event, "message": ""}
+                self.assertEqual(detect_attack(log), expected)
+
+    def test_detector_counts_detected_attack_types(self):
+        detector = Detector()
+        detector.analyze({
+            "service": "android", "event": "android_fatal", "message": "",
+            "level": "FATAL", "timestamp": START, "repeat": 2,
+        })
+        self.assertEqual(detector.attack_types["application_disruption"], 2)
 
 
 if __name__ == "__main__":

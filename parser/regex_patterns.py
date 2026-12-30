@@ -26,6 +26,21 @@ WINDOWS_PATTERN = re.compile(
     r"^(?P<timestamp>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}),\s+"
     r"(?P<level>\w+)\s+(?P<component>\S+)\s+(?P<message>.*)$"
 )
+# Android logcat satırı: "03-17 16:13:38.811  1702  2395 D Tag: mesaj"
+ANDROID_PATTERN = re.compile(
+    r"^(?P<timestamp>\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3})\s+"
+    r"(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEF])\s+"
+    r"(?P<component>[^:\s]+):\s+(?P<message>.*)$"
+)
+# BlueGene/L satırı; ilk alan hata özetlerinde "-" veya olay türü olabilir.
+BGL_PATTERN = re.compile(
+    r"^(?:APPREAD\s+|-\s+)?"
+    r"(?P<epoch>\d+)\s+(?P<date>\d{4}\.\d{2}\.\d{2})\s+"
+    r"(?P<node>\S+)\s+(?P<timestamp>\d{4}-\d{2}-\d{2}-\d{2}\.\d{2}\.\d{2}\.\d+)\s+"
+    r"(?P<source_node>\S+)\s+(?P<facility>\S+)\s+(?P<component>\S+)\s+"
+    r"(?P<level>INFO|WARN|WARNING|ERROR|SEVERE|FATAL)\s+(?P<message>.*)$",
+    re.IGNORECASE,
+)
 
 # --- Syslog mesajları ---
 # Syslog aynı satırı tekrar yazmak yerine "message repeated 5 times: [ ... ]" der.

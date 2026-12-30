@@ -1,0 +1,424 @@
+(() => {
+  const h = React.createElement;
+  const { useEffect, useMemo, useState } = React;
+
+  async function request(url, options) {
+    const response = await fetch(url, options);
+    const body = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(body?.detail || `Sunucu ${response.status}`);
+    return body;
+  }
+
+  function Panel(title, subtitle, content, actions) {
+    return h("article", { className: "panel" },
+      h("header", { className: "panel-header" },
+        h("div", null, h("h2", null, title), subtitle && h("p", null, subtitle)),
+        actions || null),
+      content);
+  }
+
+  function DetailsDrawer({ report, onClose, onBanned, bannedAddresses, closing }) {
+    const [opened, setOpened] = useState(false);
+
+    useEffect(() => {
+      setOpened(false);
+      const timer = window.setTimeout(() => setOpened(true), 60);
+      return () => window.clearTimeout(timer);
+    }, [report]);
+
+    if (!report) return null;
+
+    const modalState = closing ? "closing" : opened ? "open" : "entering";
+    return h("div", { className: `drawer-backdrop ${modalState}`, onClick: event => {
+      if (event.target === event.currentTarget) onClose();
+    } },
+      h("section", { className: `drawer ${closing ? "closing" : opened ? "open" : "entering"}`, role: "dialog", "aria-modal": "true" },
+        h("header", null,
+          h("button", { className: "icon-button", onClick: onClose, "aria-label": "Detayı kapat" }, "×"),
+          h("h2", null, `Güvenlik özeti • ${report.address}`),
+          h("p", null, `${report.entries.length} bulgu · ${report.source}`)),
+        h("div", { className: "report-details" },
+          report.entries.map((item, index) => h("article", { className: "report-detail", key: `${item.type}-${index}` },
+            h("strong", null, item.type),
+            h("div", { className: "detail-grid" },
+              h("div", { className: "detail" }, h("small", null, "Kaynak"), h("strong", null, item.source)),
+              h("div", { className: "detail" }, h("small", null, "Servis"), h("strong", null, item.service)),
+              h("div", { className: "detail" }, h("small", null, "Önem"), h("strong", null, item.severity)),
+              h("div", { className: "detail" }, h("small", null, "Risk"), h("strong", null, `${item.risk_score || 0} / 100`)),
+              h("div", { className: "detail" }, h("small", null, "Son bulgu"), h("strong", null, item.timestamp))),
+            h("div", { className: "mitre-list" },
+              (item.mitre || []).map(tag => h("span", { className: "mitre-tag", key: tag.id }, `${tag.id} · ${tag.name}`))),
+            item.message && h("div", { className: "message" }, item.message))),
+        ),
+        h("div", { className: "recommendation" },
+          h("strong", null, "IP işlemleri"),
+          h("p", null, report.address),
+          h("button", { className: "button button-danger", disabled: bannedAddresses?.has(report.address), onClick: async () => {
+            try {
+              const item = await request(`/api/bans/${encodeURIComponent(report.address)}?reason=${encodeURIComponent("SOC güvenlik raporu")}`, { method: "POST" });
+              window.alert(`${item.item.ip} ban listesine eklendi`);
+              onBanned?.();
+              closeReport();
+            } catch (error) {
+              window.alert(error.message);
+            }
+          } }, bannedAddresses?.has(report.address) ? "Zaten Banlı" : "Bu IP'yi Banla"))),
+      );
+  }
+
+  function BarChart(title, items) {
+    const max = Math.max(1, ...items.map(item => item.value));
+    const bars = items.map(item =>
+      h("div", { className: "bar-row", key: item.label },
+        h("span", null, item.label),
+        h("div", { className: "bar-track" }, h("i", { style: { width: `${item.value / max * 100}%` } })),
+        h("strong", null, item.value)));
+    return Panel(title, null, h("div", { className: "bar-chart" }, bars));
+  }
+
+  function App() {
+    const [theme, setTheme] = useState(localStorage.getItem("sentinel-theme") || "dark");
+    const [page, setPage] = useState("overview");
+    const [status, setStatus] = useState({ source_titles: [], sources: {} });
+    const [incidents, setIncidents] = useState([]);
+    const [audit, setAudit] = useState([]);
+    const [models, setModels] = useState([]);
+    const [mlAnomalies, setMlAnomalies] = useState([]);
+    const [search, setSearch] = useState("");
+    const [source, setSource] = useState("");
+    const [severity, setSeverity] = useState("");
+    const [address, setAddress] = useState("");
+    const [toast, setToast] = useState("");
+    const [selectedReport, setSelectedReport] = useState(null);
+    const [modalClosing, setModalClosing] = useState(false);
+    const [sortKey, setSortKey] = useState("timestamp");
+    const [sortDirection, setSortDirection] = useState("desc");
+    const [pageNumber, setPageNumber] = useState(1);
+    const [bannedAddresses, setBannedAddresses] = useState(new Set());
+    const [banItems, setBanItems] = useState([]);
+
+    useEffect(() => {
+      document.documentElement.dataset.theme = theme;
+      localStorage.setItem("sentinel-theme", theme);
+    }, [theme]);
+
+    async function loadStatus() {
+      try {
+        const nextStatus = await request("/api/status");
+        setStatus(nextStatus);
+        setMlAnomalies(Object.values(nextStatus.sources || {}).flatMap(result =>
+          (result.ml_anomalies || []).map(item => ({
+            ...item,
+            source: result.title,
+          })),
+        ).sort((left, right) => right.score - left.score));
+      } catch (error) {
+        setToast(error.message);
+      }
+    }
+
+    async function loadOperations() {
+      try {
+        const [incidentData, auditData, modelData] = await Promise.all([
+          request("/api/incidents"),
+          request("/api/audit"),
+          request("/api/model/registry"),
+        ]);
+        setIncidents(incidentData.items);
+        setAudit(auditData.items);
+        setModels(modelData.items);
+      } catch (error) {
+        setToast(error.message);
+      }
+    }
+
+    async function loadBans() {
+      try {
+        const result = await request("/api/bans");
+        setBanItems(result.items);
+        setBannedAddresses(new Set(result.items.map(item => item.ip)));
+      } catch (error) {
+        setToast(error.message);
+      }
+    }
+
+    useEffect(() => {
+      loadStatus();
+      loadOperations();
+      loadBans();
+      const stream = new EventSource("/api/events");
+      stream.onopen = loadStatus;
+      stream.onmessage = event => {
+        const data = JSON.parse(event.data);
+        if (data.type === "source_complete" || data.type === "analysis_complete") loadStatus();
+      };
+      return () => stream.close();
+    }, []);
+
+    const reports = useMemo(() => {
+      const grouped = new Map();
+      Object.values(status.sources).forEach(result => {
+        (result.security_report || []).forEach(item => {
+          const key = item.ip || item.remote_host || "Adres belirtilmedi";
+          if (!grouped.has(key)) grouped.set(key, { address: key, entries: [], timestamp: "" });
+          const report = grouped.get(key);
+          report.entries.push(item);
+          if (item.timestamp > report.timestamp) report.timestamp = item.timestamp;
+        });
+      });
+      return [...grouped.values()].map(report => ({
+        ...report,
+        summary: report.entries.map(item => item.type).join(", "),
+        source: [...new Set(report.entries.map(item => item.source))].join(", "),
+        severity: report.entries[0]?.severity || "medium",
+        risk: Math.max(...report.entries.map(item => item.risk_score || 0)),
+      }));
+    }, [status.sources]);
+
+    const filteredReports = reports.filter(report => {
+      const haystack = `${report.address} ${report.summary} ${report.source}`.toLowerCase();
+      return (!search || haystack.includes(String(search).toLowerCase()))
+        && (!source || report.entries.some(item => item.source === source))
+        && (!severity || report.entries.some(item => item.severity === severity))
+        && (!address || String(report.address).toLowerCase().includes(String(address).toLowerCase()));
+    }).sort((left, right) => {
+      const leftValue = left[sortKey] ?? "";
+      const rightValue = right[sortKey] ?? "";
+      const comparison = typeof leftValue === "number"
+        ? leftValue - rightValue
+        : String(leftValue).localeCompare(String(rightValue));
+      return sortDirection === "asc" ? comparison : -comparison;
+    });
+    useEffect(() => setPageNumber(1), [search, source, severity, address, sortKey, sortDirection]);
+    const pageCount = Math.max(1, Math.ceil(filteredReports.length / 10));
+    const visibleReports = filteredReports.slice((pageNumber - 1) * 10, pageNumber * 10);
+
+    async function analyze() {
+      try {
+        await request("/api/analyze", { method: "POST" });
+        setToast("Analiz başlatıldı");
+      } catch (error) {
+        setToast(error.message);
+      }
+    }
+
+    function openReport(report) {
+      setModalClosing(false);
+      setSelectedReport(report);
+    }
+
+    function closeReport() {
+      if (modalClosing) return;
+      setModalClosing(true);
+      window.setTimeout(() => {
+        setSelectedReport(null);
+        setModalClosing(false);
+      }, 280);
+    }
+
+    const navButtons = [
+      ["overview", "◫ Genel Bakış"],
+      ["bans", "⊘ IP Ban Yönetimi"],
+      ["incidents", "! Alert / Incident"],
+      ["audit", "≡ Audit Log"],
+      ["models", "◇ Model Kayıtları"],
+    ].map(([key, label]) => h("button", {
+      key,
+      className: `nav-item ${page === key ? "active" : ""}`,
+      onClick: () => setPage(key),
+    }, label));
+
+    const sidebar = h("aside", { className: "sidebar" },
+      h("a", { className: "brand", href: "/" },
+        h("span", { className: "brand-mark" }, "S"),
+        h("span", null, "Sentinel SOC", h("small", null, "Security Operations"))),
+      h("nav", null,
+        h("p", { className: "nav-label" }, "Monitoring"),
+        navButtons.slice(0, 2),
+        h("p", { className: "nav-label" }, "Operations"),
+        navButtons.slice(2)),
+      h("button", {
+        className: "theme-toggle",
+        onClick: () => setTheme(theme === "dark" ? "light" : "dark"),
+      }, theme === "dark" ? "☀ Açık Tema" : "☾ Karanlık Tema"));
+
+    let content;
+    if (page === "overview") {
+      const metricCards = status.source_titles.map(title =>
+        h("article", { className: "metric", key: title },
+          h("span", null, title),
+          h("strong", null, status.sources[title]?.parsed || 0)));
+
+      const filterControls = h("div", { className: "event-filters" },
+        h("input", { placeholder: "Arama", value: search, onChange: event => setSearch(event.target.value) }),
+        h("select", { value: source, onChange: event => setSource(event.target.value) },
+          h("option", { value: "" }, "Tüm log türleri"),
+          ...status.source_titles.map(title => h("option", { key: title, value: title }, title))),
+        h("select", { value: severity, onChange: event => setSeverity(event.target.value) },
+          h("option", { value: "" }, "Tüm önemler"),
+          ...["critical", "high", "medium", "low"].map(value => h("option", { key: value, value }, value))),
+        h("input", { placeholder: "Adres", value: address, onChange: event => setAddress(event.target.value) }));
+
+      const table = h("div", { className: "table-scroll" },
+        h("table", { className: "report-table" },
+          h("thead", null, h("tr", null,
+            h("th", null, "IP / Adres"),
+            h("th", null, "Tespit özeti"),
+            h("th", null, "Kaynak"),
+            h("th", null, "Önem"),
+            h("th", null, "Risk"),
+            h("th", null, "Son alarm"),
+            h("th", null, ""))),
+          h("tbody", null, visibleReports.map((report, index) =>
+            h("tr", {
+              key: `${report.address}-${index}`,
+              tabIndex: 0,
+              onClick: () => openReport(report),
+              onKeyDown: event => {
+                if (event.key === "Enter" || event.key === " ") setSelectedReport(report);
+              },
+            },
+              h("td", { className: "ip" }, report.address),
+              h("td", { className: "event-name" }, report.summary),
+              h("td", null, report.source),
+              h("td", null, h("span", { className: `severity-badge severity-${report.severity}` }, report.severity)),
+              h("td", null, h("strong", null, report.risk)),
+              h("td", null, report.timestamp),
+              h("td", null, h("button", { className: "button table-detail-button", onClick: event => {
+                event.stopPropagation();
+                openReport(report);
+              } }, "Detay")))))));
+
+      content = h("div", null,
+        h("header", { className: "page-header" },
+          h("div", null,
+            h("p", { className: "breadcrumb" }, "Sentinel SOC / Genel Bakış"),
+            h("h1", null, "Güvenlik Operasyon Merkezi"),
+            h("p", { className: "page-description" }, "Tüm log kaynakları için gerçek zamanlı tehdit görünürlüğü")),
+          h("button", { className: "button button-primary", onClick: analyze }, "Analizi Başlat")),
+        h("section", { className: "metrics" }, metricCards),
+        h("section", { className: "dashboard-grid" },
+          BarChart("Kaynaklara Göre Şüpheli Davranış", status.source_titles.map(title => ({
+            label: title,
+            value: reports.filter(report => report.entries.some(item => item.source === title)).length,
+          }))),
+          BarChart("Önem Dağılımı", ["critical", "high", "medium", "low"].map(label => ({
+            label,
+            value: reports.filter(report => report.severity === label).length,
+          })))),
+        Panel("Şüpheli Davranışlar", "Arama, filtreleme ve adres bazlı inceleme",
+          h("div", null,
+            filterControls,
+            table,
+            h("div", { className: "pagination" },
+              h("button", { className: "button", disabled: pageNumber === 1, onClick: () => setPageNumber(pageNumber - 1) }, "Önceki"),
+              h("span", null, `${pageNumber} / ${pageCount}`),
+              h("button", { className: "button", disabled: pageNumber === pageCount, onClick: () => setPageNumber(pageNumber + 1) }, "Sonraki"))),
+          h("span", { className: "badge" }, `${filteredReports.length} RAPOR`)));
+    } else if (page === "incidents") {
+      const incidentCards = incidents.map(item =>
+        h("article", { className: "incident-card", key: item.id },
+          h("strong", null, item.title),
+          h("span", null, `${item.status} · Risk ${item.risk_score}`),
+          h("p", null, item.address),
+          h("div", { className: "mitre-list" },
+            (item.mitre || []).map(tag => h("span", { className: "mitre-tag", key: tag.id }, `${tag.id} ${tag.name}`)))));
+      content = Panel("Alert / Incident Yönetimi", "Incident durumu ve olay zinciri", h("div", { className: "incident-list" }, incidentCards));
+    } else if (page === "audit") {
+      const auditRows = audit.map(item =>
+        h("div", { className: "audit-row", key: item.id },
+          h("strong", null, item.actor),
+          h("span", null, `${item.action} → ${item.target}`),
+          h("small", null, item.created_at)));
+      content = Panel("Audit Log", "Ban, incident, feedback ve model işlemleri", h("div", { className: "audit-list" }, auditRows));
+    } else if (page === "models") {
+      const modelRows = models.map(item =>
+        h("div", { className: "audit-row", key: item.id },
+          h("strong", null, item.version),
+          h("span", null, `P: ${item.metrics.precision} · R: ${item.metrics.recall} · FP: ${item.metrics.false_positive_rate}`),
+          h("small", null, item.created_at)));
+      const anomalySummary = h("section", { className: "metrics ml-metrics" },
+        h("article", { className: "metric" }, h("span", null, "ML Anomali"), h("strong", null, mlAnomalies.length)),
+        h("article", { className: "metric" }, h("span", null, "Yüksek Risk"), h("strong", null, mlAnomalies.filter(item => item.risk_level === "high").length)),
+        h("article", { className: "metric" }, h("span", null, "Ban Önerisi"), h("strong", null, mlAnomalies.filter(item => item.ban_recommended).length)),
+        h("article", { className: "metric" }, h("span", null, "Model Versiyonu"), h("strong", null, "6")));
+      const anomalyRows = mlAnomalies.slice(0, 50).map((item, index) =>
+        h("div", { className: "ml-anomaly-row", key: `${item.timestamp}-${index}` },
+          h("div", null,
+            h("strong", null, item.event || "bilinmeyen olay"),
+            h("span", { className: `severity-badge severity-${item.risk_level}` }, item.risk_level)),
+          h("small", null, `${item.source} · ${item.timestamp} · skor ${item.score}`),
+          h("p", null, item.message),
+          h("small", null, item.reason)));
+      content = h("div", null,
+        anomalySummary,
+        Panel("Model Kayıtları", "Versiyon ve Precision / Recall / false-positive kayıtları",
+          h("div", { className: "audit-list" }, modelRows)),
+        Panel("ML Anomali Tahminleri", "IsolationForest tarafından bulunan nadir davranışlar",
+          h("div", { className: "ml-anomaly-list" }, anomalyRows.length ? anomalyRows : h("div", { className: "empty" }, "ML anomali bulunamadı")),
+          h("button", { className: "button", onClick: async () => {
+            try {
+              const result = await request("/api/model/feedback-retrain", { method: "POST" });
+              setToast(`Human-feedback eğitimi tamamlandı: ${Object.keys(result.metrics).length} kaynak`);
+              await loadOperations();
+            } catch (error) {
+              setToast(error.message);
+            }
+          } }, "Human Feedback ile Yeniden Eğit")));
+    } else if (page === "bans") {
+      const banRows = banItems.map(item =>
+        h("tr", { key: item.ip },
+          h("td", { className: "ip" }, item.ip),
+          h("td", null, item.reason),
+          h("td", null, item.banned_at),
+          h("td", null, h("button", {
+            className: "button button-danger",
+            onClick: async () => {
+              try {
+                await request(`/api/bans/${encodeURIComponent(item.ip)}`, { method: "DELETE" });
+                setToast(`${item.ip} ban kaldırıldı`);
+                await loadBans();
+              } catch (error) {
+                setToast(error.message);
+              }
+            },
+          }, "Banı Kaldır"))));
+      content = h("div", null,
+        h("header", { className: "page-header" },
+          h("div", null,
+            h("p", { className: "breadcrumb" }, "Sentinel SOC / Ban Yönetimi"),
+            h("h1", null, "IP Ban Yönetimi"),
+            h("p", { className: "page-description" }, "Banlı IP kayıtları ve kaldırma işlemleri")),
+          h("button", { className: "button", onClick: loadBans }, "Yenile")),
+        Panel("Banlı IP'ler", `${banItems.length} aktif kayıt`,
+          h("div", { className: "table-scroll" },
+            h("table", { className: "report-table ban-table" },
+              h("thead", null, h("tr", null,
+                h("th", null, "IP"),
+                h("th", null, "Sebep"),
+                h("th", null, "Ban tarihi"),
+                h("th", null, ""))),
+              h("tbody", null, banRows.length ? banRows : h("tr", null,
+                h("td", { colSpan: 4, className: "empty" }, "Banlı IP bulunamadı")))))));
+    } else {
+      content = Panel("Sayfa Bulunamadı", null, h("p", { style: { padding: "16px" } }, "Seçilen sayfa bulunamadı."));
+    }
+
+    return h("div", { className: "app-shell" },
+      sidebar,
+      h("main", null, content),
+      h(DetailsDrawer, {
+        report: selectedReport,
+        onClose: closeReport,
+        onBanned: async () => {
+          setToast("IP ban listesine eklendi");
+          await loadBans();
+        },
+        bannedAddresses,
+        closing: modalClosing,
+      }),
+      toast ? h("div", { className: "toast show", onClick: () => setToast("") }, toast) : null);
+  }
+
+  ReactDOM.createRoot(document.getElementById("root")).render(h(App));
+})();

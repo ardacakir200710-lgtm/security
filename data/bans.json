@@ -1,1 +1,32 @@
-{}
+{
+  "150.183.249.110": {
+    "ip": "150.183.249.110",
+    "reason": "Öneri: Brute-force: 60 sn içinde 50 deneme • ML: olağandışı IP davranışı (%78)",
+    "banned_at": "2026-12-30T11:36:25.026826+03:00",
+    "status": "active"
+  },
+  "183.62.140.253": {
+    "ip": "183.62.140.253",
+    "reason": "Öneri: Brute-force: 60 sn içinde 32 deneme • ML: olağandışı IP davranışı (%67)",
+    "banned_at": "2026-12-30T11:36:28.760812+03:00",
+    "status": "active"
+  },
+  "187.141.143.180": {
+    "ip": "187.141.143.180",
+    "reason": "Öneri: Brute-force: 60 sn içinde 12 deneme • ML: olağandışı IP davranışı (%66)",
+    "banned_at": "2026-12-30T11:36:31.215801+03:00",
+    "status": "active"
+  },
+  "103.99.0.122": {
+    "ip": "103.99.0.122",
+    "reason": "SOC güvenlik raporu",
+    "banned_at": "2026-12-30T13:07:59.658677+03:00",
+    "status": "active"
+  },
+  "88.147.143.242": {
+    "ip": "88.147.143.242",
+    "reason": "SOC güvenlik raporu",
+    "banned_at": "2026-12-30T13:09:12.509750+03:00",
+    "status": "active"
+  }
+}

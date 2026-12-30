@@ -5,101 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Sentinel SOC güvenlik operasyon paneli">
   <title>Sentinel SOC | Güvenlik Operasyon Merkezi</title>
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=20261230-1315">
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Sol menü -->
-    <aside class="sidebar">
-      <a class="brand" href="/">
-        <span class="brand-mark">S</span>
-        <span>Sentinel SOC<small>Security Operations</small></span>
-      </a>
-      <nav aria-label="Ana menü">
-        <p class="nav-label">Monitoring</p>
-        <button class="nav-item active" data-scroll="overview">◫ <span>Genel Bakış</span></button>
-        <button class="nav-item" data-scroll="events">⌁ <span>Şüpheli Davranışlar</span></button>
-        <button class="nav-item" data-scroll="bans">⊘ <span>IP Ban Yönetimi</span></button>
-        <p class="nav-label">System</p>
-        <a class="nav-item" href="/docs">↗ <span>API Dokümantasyonu</span></a>
-      </nav>
-    </aside>
-
-    <main id="overview">
-      <header class="page-header">
-        <div>
-          <p class="breadcrumb">Sentinel SOC / Genel Bakış</p>
-          <h1>Güvenlik Operasyon Merkezi</h1>
-          <p class="page-description">Tüm log kaynakları için gerçek zamanlı tehdit görünürlüğü</p>
-        </div>
-        <div class="actions">
-          <button class="button button-secondary" id="refreshBans">Banları Yenile</button>
-          <button class="button button-primary" id="runAnalysis">
-            <span class="button-label">Analizi Başlat</span>
-          </button>
-        </div>
-      </header>
-
-      <!-- Özet göstergeler: sayıları app.js doldurur -->
-      <section class="metrics" aria-label="Özet göstergeler">
-        <article class="metric"><span>Kaynak</span><strong id="metricSources">0</strong></article>
-        <article class="metric"><span>Ayrıştırılan</span><strong id="metricParsed">0</strong></article>
-        <article class="metric"><span>Tekil Tehdit IP</span><strong id="metricSuspicious">0</strong></article>
-        <article class="metric"><span>ML Anomali</span><strong id="metricAnomalies">0</strong></article>
-        <article class="metric"><span>Kayıtlı Ban</span><strong id="metricBans">0</strong></article>
-      </section>
-
-      <!-- Log kaynakları ve ban listesi: içerikleri app.js oluşturur -->
-      <section class="dashboard-grid">
-        <article class="panel">
-          <header class="panel-header">
-            <div><h2>Log Kaynakları</h2><p>Kaynak bazlı canlı analiz durumu</p></div>
-            <span class="badge" id="analysisStatus">BEKLİYOR</span>
-          </header>
-          <div class="source-grid" id="sourceCards"></div>
-        </article>
-
-        <article class="panel" id="bans">
-          <header class="panel-header">
-            <div><h2>IP Ban Yönetimi</h2><p>Yalnızca kayıt tutar, ağ trafiğini engellemez</p></div>
-            <span class="badge">KAYIT</span>
-          </header>
-          <!-- ML ve kural motorunun ban önerileri; altında kayıtlı banlar -->
-          <div class="recommendation-list" id="recommendationList"></div>
-          <div class="ban-list" id="banList"></div>
-        </article>
-      </section>
-
-      <!-- Şüpheli davranışlar tablosu -->
-      <article class="panel events-panel" id="events">
-        <header class="panel-header">
-          <div><h2>Şüpheli Davranışlar</h2><p>Şüpheli girişler ve güvenlik olayları IP başına özetlenir</p></div>
-          <span class="badge" id="eventCount">0 RAPOR</span>
-        </header>
-        <div class="table-scroll">
-          <table>
-            <thead><tr><th>IP / Adres</th><th>Tespit özeti</th><th>Kaynaklar</th><th>Son alarm</th></tr></thead>
-            <tbody id="eventRows"></tbody>
-          </table>
-        </div>
-      </article>
-    </main>
-  </div>
-
-  <!-- Satıra tıklanınca açılan detay paneli -->
-  <div class="drawer-backdrop" id="drawerBackdrop" aria-hidden="true">
-    <section class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
-      <header>
-        <button class="icon-button" id="closeDrawer" aria-label="Detayı kapat">×</button>
-        <h2 id="drawerTitle"></h2>
-        <p id="drawerSubtitle"></p>
-      </header>
-      <div id="drawerBody"></div>
-    </section>
-  </div>
-
-  <!-- Kısa bildirim -->
-  <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="/static/app.js"></script>
+  <div id="root"></div>
+  <script src="/static/vendor/react.production.min.js"></script>
+  <script src="/static/vendor/react-dom.production.min.js"></script>
+  <script src="/static/react-app.js?v=20261230-1315"></script>
 </body>
 </html>

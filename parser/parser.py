@@ -6,8 +6,10 @@ from config import LOG_YEARS
 from ip_utils import normalize_ip
 
 from .regex_patterns import (
+    ANDROID_PATTERN,
     APACHE_CLIENT_PATTERN,
     APACHE_PATTERN,
+    BGL_PATTERN,
     FROM_PATTERN,
     HDFS_PATTERN,
     HTTP_STATUS_PATTERN,
@@ -331,6 +333,70 @@ def parse_windows(line, year=None):
     )
 
 
+ANDROID_LEVELS = {"V": "VERBOSE", "D": "DEBUG", "I": "INFO", "W": "WARNING", "E": "ERROR", "F": "FATAL"}
+
+
+def _android_event(message, level):
+    message_lower = message.lower()
+    if "fatal exception" in message_lower or level == "FATAL":
+        return "android_fatal"
+    if "crash" in message_lower or "anr" in message_lower or level == "ERROR":
+        return "android_error"
+    if level == "WARNING":
+        return "android_warning"
+    if level == "INFO":
+        return "android_info"
+    return "android_event"
+
+
+def parse_android(line, year=None):
+    match = ANDROID_PATTERN.match(line)
+    if not match:
+        return None
+    timestamp = datetime.strptime(
+        f"{year or datetime.now().year}-{match.group('timestamp')}",
+        "%Y-%m-%d %H:%M:%S.%f",
+    )
+    level_code = match.group("level")
+    level = ANDROID_LEVELS[level_code]
+    message = match.group("message").strip()
+    return _build_log(
+        "android", timestamp, level, _android_event(message, level), message,
+        component=match.group("component"),
+    )
+
+
+def _bgl_event(message, level):
+    message_lower = message.lower()
+    if level in ("FATAL", "SEVERE") or "fatal" in message_lower:
+        return "bgl_fatal"
+    if level == "ERROR" or "error" in message_lower or "exception" in message_lower:
+        return "bgl_error"
+    if level in ("WARN", "WARNING") or "warning" in message_lower:
+        return "bgl_warning"
+    if "core" in message_lower or "parity" in message_lower:
+        return "bgl_hardware_event"
+    return "bgl_event"
+
+
+def parse_bgl(line, year=None):
+    match = BGL_PATTERN.match(line)
+    if not match:
+        return None
+    timestamp_text = match.group("timestamp").replace("-", ":", 3)
+    timestamp = datetime.strptime(timestamp_text, "%Y:%m:%d:%H.%M.%S.%f")
+    level = match.group("level").upper()
+    level = "WARNING" if level == "WARN" else "ERROR" if level == "SEVERE" else level
+    message = match.group("message").strip()
+    address = IPV4_PATTERN.search(message)
+    return _build_log(
+        "bgl", timestamp, level, _bgl_event(message, level), message,
+        source=normalize_ip(address.group("ip")) if address else None,
+        port=address.group("port") if address else None,
+        component=f"{match.group('facility')} {match.group('component')}",
+    )
+
+
 # Log türü -> o türü ayrıştıran fonksiyon. Yeni bir tür eklemek için buraya yazılır.
 PARSERS = {
     "ssh": parse_ssh,
@@ -338,6 +404,8 @@ PARSERS = {
     "linux": parse_linux,
     "hdfs": parse_hdfs,
     "windows": parse_windows,
+    "android": parse_android,
+    "bgl": parse_bgl,
 }
 
 

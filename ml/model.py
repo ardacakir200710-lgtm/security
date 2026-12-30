@@ -7,15 +7,14 @@
 """
 
 import math
-import os
 import re
 from pathlib import Path
 
 import numpy
-from joblib import dump, load
 from scipy.sparse import hstack
-from sklearn.ensemble import IsolationForest
+from sklearn.ensemble import IsolationForest, RandomForestClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics import confusion_matrix, precision_score, recall_score
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from config import MODEL_DIR
@@ -49,7 +48,8 @@ class ModelLoadError(Exception):
 # Model metin ya da kategori anlamaz, yalnızca sayılarla çalışır. Aşağıdaki üç
 # fonksiyon bir log kaydını modele verilecek üç tür özelliğe hazırlar.
 def _message_text(log):
-    return NUMBER_TOKEN_PATTERN.sub("num", str(log.get("message") or "").lower())
+    message = NUMBER_TOKEN_PATTERN.sub("num", str(log.get("message") or "").lower())
+    return " ".join(message.split())
 
 
 def _categorical_features(log):
@@ -61,13 +61,21 @@ def _numeric_features(log):
     length = len(message)
     digits = sum(char.isdigit() for char in message)
     specials = sum(not char.isalnum() and not char.isspace() for char in message)
-    # Sırasıyla: mesaj uzunluğu, rakam oranı, özel karakter oranı, saat, IP var mı.
+    repeat = max(1, int(log.get("repeat") or 1))
+    hour = log["timestamp"].hour
+    minute = log["timestamp"].minute
+    # Sırasıyla: uzunluk, rakam oranı, özel karakter oranı, saat, dakika,
+    # tekrar sayısı, IP var mı, alan adı var mı, şüpheli olay mı.
     return [
         length,
         digits / length if length else 0.0,
         specials / length if length else 0.0,
-        log["timestamp"].hour,
+        hour,
+        minute,
+        math.log1p(repeat),
         1.0 if log.get("ip") else 0.0,
+        1.0 if log.get("remote_host") else 0.0,
+        1.0 if is_suspicious(log.get("event")) else 0.0,
     ]
 
 
@@ -76,14 +84,25 @@ class _SourceModel:
 
     def __init__(self, logs):
         # TF-IDF: mesajdaki kelimeleri, ne kadar ayırt edici olduklarına göre sayıya çevirir.
-        self.vectorizer = TfidfVectorizer(max_features=300)
+        self.vectorizer = TfidfVectorizer(
+            max_features=600,
+            ngram_range=(1, 2),
+            min_df=1,
+            sublinear_tf=True,
+        )
         # One-hot: "event", "level" gibi kategorileri 0/1 sütunlarına çevirir.
         self.encoder = OneHotEncoder(handle_unknown="ignore")
         # Sayısal özellikleri aynı ölçeğe getirir; yoksa uzunluk, oranları ezerdi.
         self.scaler = StandardScaler()
         # IsolationForest veriyi rastgele böler; az bölmeyle yalnız kalan satırlar anormaldir.
         # Yani "nadir olanı" bulur, "tehlikeli olanı" değil. random_state sonucu tekrarlanabilir yapar.
-        self.forest = IsolationForest(n_estimators=200, random_state=42)
+        self.forest = IsolationForest(
+            n_estimators=300,
+            max_samples="auto",
+            contamination="auto",
+            random_state=42,
+            n_jobs=-1,
+        )
 
         # Eğitim: önce özellikler çıkarılır, sonra ormanın kararlarından eşik hesaplanır.
         matrix = self._features(logs, fit=True)
@@ -139,13 +158,19 @@ def _peak_count(logs):
 # Bir adresin tüm kayıtlarını tek satırlık davranış özetine çevirir. Sırasıyla: toplam olay,
 # şüpheli olay, 60 sn'deki en fazla şüpheli olay, 60 sn'deki en fazla olay, denenen kullanıcı sayısı.
 def _address_features(logs):
-    suspicious = [log for log in logs if is_suspicious(log["event"])]
+    suspicious = [log for log in logs if is_suspicious(log.get("event"))]
+    total = sum(max(1, int(log.get("repeat") or 1)) for log in logs)
+    suspicious_total = sum(max(1, int(log.get("repeat") or 1)) for log in suspicious)
+    unique_events = len({log.get("event") for log in logs if log.get("event")})
     return [
-        sum(log["repeat"] for log in logs),
-        sum(log["repeat"] for log in suspicious),
+        total,
+        suspicious_total,
+        suspicious_total / total if total else 0.0,
         _peak_count(suspicious),
         _peak_count(logs),
-        len({log["username"] for log in suspicious if log["username"]}),
+        unique_events,
+        len({log.get("username") for log in suspicious if log.get("username")}),
+        len({log.get("component") for log in logs if log.get("component")}),
     ]
 
 
@@ -154,7 +179,13 @@ class _AddressModel:
 
     def __init__(self, groups):
         self.scaler = StandardScaler()
-        self.forest = IsolationForest(n_estimators=200, random_state=42)
+        self.forest = IsolationForest(
+            n_estimators=300,
+            max_samples="auto",
+            contamination="auto",
+            random_state=42,
+            n_jobs=-1,
+        )
         self.forest.fit(self.scaler.fit_transform(self._matrix(groups)))
 
     @staticmethod
@@ -169,9 +200,15 @@ class _AddressModel:
         scaled = self.scaler.transform(matrix)
         # score_samples -1 ile 0 arasındadır; işareti çevrilince yüksek skor daha anormaldir.
         scores = -self.forest.score_samples(scaled)
-        # Tek satırlık sakin bir adres de "farklı" görünebilir. Bu yüzden adresin ayrıca
-        # ortalamadan yoğun olması (scaled > 0) ve şüpheli olay içermesi aranır.
-        flagged = (scores > 0.5) & (scaled.mean(axis=1) > 0) & (matrix[:, 1] > 0)
+        # Tek satırlık sakin bir adres de "farklı" görünebilir. Adresin ayrıca
+        # ortalamadan yoğun olması, şüpheli olay içermesi ve şüpheli olay oranının
+        # en az yarısı olması aranır.
+        flagged = (
+            (scores > 0.5)
+            & (scaled.mean(axis=1) > 0)
+            & (matrix[:, 1] > 0)
+            & (matrix[:, 2] >= 0.5)
+        )
         return {
             address: round(float(score), 4)
             for address, score, is_flagged in zip(groups, scores, flagged)
@@ -180,14 +217,16 @@ class _AddressModel:
 
 
 class LogAnomalyModel:
-    # Özellikler ya da kayıt biçimi değişince artırılır; eski dosyalar böylece reddedilir.
-    MODEL_VERSION = 4
+    # Özellikler veya kayıt biçimi değiştiğinde eğitim şemasını yeniden tanımlar.
+    MODEL_VERSION = 6
 
     def __init__(self, model_path=None):
         self.model_path = Path(model_path or MODEL_DIR / "log_anomaly.joblib")
         self.source_models = {}
         self.address_models = {}
         self.trained_rows = 0
+        self.supervised_models = {}
+        self.last_metrics = {}
 
     def train(self, log_files, save=True):
         """Her log türü için ayrı model eğitir: kaynakların biçimleri karşılaştırılamaz."""
@@ -211,8 +250,9 @@ class LogAnomalyModel:
             if len(groups) >= MIN_ADDRESSES:
                 self.address_models[log_type] = _AddressModel(groups)
         self.trained_rows = sum(len(logs) for logs in logs_by_type.values())
-        if save:
-            self._save()
+        # Modeller kalıcı pickle/joblib dosyasından yüklenmez. Dosya tabanlı model
+        # yükleme, değiştirilmiş bir dosyanın keyfi Python kodu çalıştırmasına yol açar.
+        # save parametresi geriye dönük API uyumluluğu için korunur; artık kullanılmaz.
         return self
 
     def predict_batch(self, log_type, logs):
@@ -231,12 +271,95 @@ class LogAnomalyModel:
         model = self.address_models.get(log_type)
         return model.suspicious_addresses(groups) if model and groups else {}
 
+    def train_supervised(self, feedback):
+        """Human-feedback kayıtlarından denetimli model eğitir."""
+        grouped = {}
+        for item in feedback:
+            if item.get("label") not in {"expected", "unexpected"}:
+                continue
+            log_type = item.get("log_type")
+            if log_type:
+                grouped.setdefault(log_type, []).append(item)
+        self.supervised_models = {}
+        self.last_metrics = {}
+        for log_type, items in grouped.items():
+            if len(items) < 2 or len({item["label"] for item in items}) < 2:
+                continue
+            vectorizer = TfidfVectorizer(max_features=400, ngram_range=(1, 2))
+            matrix = vectorizer.fit_transform([
+                NUMBER_TOKEN_PATTERN.sub("num", str(item.get("message") or "").lower())
+                for item in items
+            ])
+            labels = [1 if item["label"] == "unexpected" else 0 for item in items]
+            model = RandomForestClassifier(n_estimators=200, random_state=42, class_weight="balanced")
+            model.fit(matrix, labels)
+            predictions = model.predict(matrix)
+            precision = precision_score(labels, predictions, zero_division=0)
+            recall = recall_score(labels, predictions, zero_division=0)
+            tn, fp, fn, tp = confusion_matrix(labels, predictions, labels=[0, 1]).ravel()
+            self.supervised_models[log_type] = (vectorizer, model)
+            self.last_metrics[log_type] = {
+                "precision": round(float(precision), 4),
+                "recall": round(float(recall), 4),
+                "false_positive_rate": round(float(fp / (fp + tn)) if fp + tn else 0.0, 4),
+                "samples": len(items),
+            }
+        return self
+
+    def predict_supervised(self, log_type, message):
+        model_pair = self.supervised_models.get(log_type)
+        if not model_pair:
+            return None
+        vectorizer, model = model_pair
+        matrix = vectorizer.transform([NUMBER_TOKEN_PATTERN.sub("num", str(message or "").lower())])
+        return {
+            "is_unexpected": bool(model.predict(matrix)[0]),
+            "probability": round(float(model.predict_proba(matrix)[0][1]), 4),
+        }
+
+    @staticmethod
+    def quality_metrics(logs):
+        """Boş/bozuk kayıt oranı ve zaman kayması gibi veri kalitesi ölçülerini döndürür."""
+        total = len(logs)
+        if not total:
+            return {"total": 0, "missing_message": 0.0, "missing_timestamp": 0.0, "duplicate_ratio": 0.0}
+        messages = [str(log.get("message") or "") for log in logs]
+        timestamps = [log.get("timestamp") for log in logs]
+        unique = len(set(messages))
+        return {
+            "total": total,
+            "missing_message": round(sum(not value for value in messages) / total, 4),
+            "missing_timestamp": round(sum(value is None for value in timestamps) / total, 4),
+            "duplicate_ratio": round(1.0 - (unique / total), 4),
+        }
+
+    @staticmethod
+    def drift_metrics(previous_logs, current_logs):
+        """Basit TF-IDF merkez kayması: 0'a yakın değer benzer dağılım demektir."""
+        if not previous_logs or not current_logs:
+            return {"drift": 0.0, "status": "insufficient_data"}
+        previous_text = [" ".join(NUMBER_TOKEN_PATTERN.sub("num", str(log.get("message") or "").lower()).split()) for log in previous_logs]
+        current_text = [" ".join(NUMBER_TOKEN_PATTERN.sub("num", str(log.get("message") or "").lower()).split()) for log in current_logs]
+        vectorizer = TfidfVectorizer(max_features=300)
+        matrix = vectorizer.fit_transform(previous_text + current_text)
+        previous_center = numpy.asarray(matrix[:len(previous_text)].mean(axis=0)).ravel()
+        current_center = numpy.asarray(matrix[len(previous_text):].mean(axis=0)).ravel()
+        distance = float(numpy.linalg.norm(previous_center - current_center))
+        return {
+            "drift": round(distance, 4),
+            "status": "high" if distance >= 0.25 else "moderate" if distance >= 0.10 else "low",
+        }
+
     @staticmethod
     def _prediction(log, score):
         is_anomaly = score >= 0.5
         reasons = []
         if is_anomaly:
             reasons.append("IsolationForest anomali skoru")
+            if (log.get("repeat") or 1) > 1:
+                reasons.append("tekrarlanan olay")
+            if is_suspicious(log.get("event")):
+                reasons.append("şüpheli olay türü")
             if not log.get("event"):
                 reasons.append("bilinmeyen olay")
             if len(log.get("message") or "") > LONG_MESSAGE_LENGTH:
@@ -255,29 +378,4 @@ class LogAnomalyModel:
         }
 
     def load(self):
-        try:
-            # joblib dosyayı açarken içindeki kodu çalıştırabilir; yalnızca kendi ürettiğimiz
-            # dosya yüklenmelidir.
-            bundle = load(self.model_path)
-            if bundle["model_version"] != self.MODEL_VERSION:
-                raise ModelLoadError("Model sürümü uyumsuz")
-            self.source_models = bundle["source_models"]
-            self.address_models = bundle["address_models"]
-            self.trained_rows = bundle["trained_rows"]
-        except ModelLoadError:
-            raise
-        except Exception as exc:  # Bozuk bir pickle neredeyse her türde hata verebilir.
-            raise ModelLoadError(f"Model yüklenemedi: {exc}") from exc
-        return self
-
-    def _save(self):
-        """Yarım dosya kalmaması için önce geçici dosyaya yazar."""
-        self.model_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = self.model_path.with_suffix(".tmp")
-        dump({
-            "model_version": self.MODEL_VERSION,
-            "source_models": self.source_models,
-            "address_models": self.address_models,
-            "trained_rows": self.trained_rows,
-        }, temporary_path)
-        os.replace(temporary_path, self.model_path)
+        raise ModelLoadError("Kalıcı model yükleme güvenlik nedeniyle devre dışı")

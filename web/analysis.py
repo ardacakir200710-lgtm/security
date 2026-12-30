@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 from threading import Lock
 
-from detector import FAILED_EVENTS, Detector, is_suspicious
+from detector import FAILED_EVENTS, Detector, is_suspicious, mitre_for_event
 from ip_utils import is_public_ip
 from ml import LogAnomalyModel, ModelLoadError
 from parser import parse_line
@@ -17,6 +17,8 @@ PROGRESS_STEP_PERCENT = 5
 MAX_ANOMALIES = 50
 MAX_BAN_RECOMMENDATIONS = 200
 SEVERITY_BY_LEVEL = {"CRITICAL": "critical", "FATAL": "critical", "ERROR": "high", "WARNING": "medium"}
+SOURCE_RELIABILITY = {"OpenSSH": 0.90, "Apache": 0.85, "Linux": 0.90, "HDFS": 0.80, "Windows": 0.95, "Android": 0.75, "BGL": 0.85}
+SEVERITY_SCORE = {"critical": 40, "high": 30, "medium": 20, "low": 10}
 
 
 def _format_timestamp(timestamp):
@@ -44,9 +46,17 @@ def build_security_report(source_title, logs, detector):
         latest = group["latest"]
         # Aynı adres için brute-force alarmı varsa satırın türü ve önemi yükseltilir.
         alarm = detector.brute_force_alarms.get((service, remote)) if event == "failed_login" else None
+        mitre = mitre_for_event(event)
+        severity = alarm["severity"] if alarm else SEVERITY_BY_LEVEL.get(latest["level"], "medium")
+        repeat_score = min(25, group["count"] * 2)
+        source_score = round(SOURCE_RELIABILITY.get(source_title, 0.70) * 20)
+        ip_history_score = min(15, len({key[2] for key in grouped if key[1] == remote}) * 5)
+        risk_score = min(100, SEVERITY_SCORE.get(severity, 10) + repeat_score + source_score + ip_history_score)
         item = {
             "type": "BRUTE_FORCE" if alarm else event,
-            "severity": alarm["severity"] if alarm else SEVERITY_BY_LEVEL.get(latest["level"], "medium"),
+            "severity": severity,
+            "risk_score": risk_score,
+            "mitre": mitre,
             "source": source_title,
             "service": service,
             "ip": latest["ip"],
@@ -215,6 +225,7 @@ class AnalysisRunner:
             "warning": detector.level_counts["WARNING"],
             "error": detector.level_counts["ERROR"],
             "events": dict(sorted(detector.event_counts.items())),
+            "attack_types": dict(sorted(detector.attack_types.items())),
             "security_report": security_report,
             "alarm_count": len(security_report),
             "ml_anomalies": anomalies[:MAX_ANOMALIES],
