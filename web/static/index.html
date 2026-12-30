@@ -9,6 +9,7 @@
 </head>
 <body>
   <div class="app-shell">
+    <!-- Sol menü -->
     <aside class="sidebar">
       <a class="brand" href="/">
         <span class="brand-mark">S</span>
@@ -29,7 +30,7 @@
         <div>
           <p class="breadcrumb">Sentinel SOC / Genel Bakış</p>
           <h1>Güvenlik Operasyon Merkezi</h1>
-          <p class="page-description">Beş log kaynağı için gerçek zamanlı tehdit görünürlüğü</p>
+          <p class="page-description">Tüm log kaynakları için gerçek zamanlı tehdit görünürlüğü</p>
         </div>
         <div class="actions">
           <button class="button button-secondary" id="refreshBans">Banları Yenile</button>
@@ -39,14 +40,16 @@
         </div>
       </header>
 
+      <!-- Özet göstergeler: sayıları app.js doldurur -->
       <section class="metrics" aria-label="Özet göstergeler">
-        <article class="metric"><span>Kaynak</span><strong>5</strong></article>
+        <article class="metric"><span>Kaynak</span><strong id="metricSources">0</strong></article>
         <article class="metric"><span>Ayrıştırılan</span><strong id="metricParsed">0</strong></article>
         <article class="metric"><span>Tekil Tehdit IP</span><strong id="metricSuspicious">0</strong></article>
         <article class="metric"><span>ML Anomali</span><strong id="metricAnomalies">0</strong></article>
-        <article class="metric"><span>Aktif Ban</span><strong id="metricBans">0</strong></article>
+        <article class="metric"><span>Kayıtlı Ban</span><strong id="metricBans">0</strong></article>
       </section>
 
+      <!-- Log kaynakları ve ban listesi: içerikleri app.js oluşturur -->
       <section class="dashboard-grid">
         <article class="panel">
           <header class="panel-header">
@@ -58,13 +61,16 @@
 
         <article class="panel" id="bans">
           <header class="panel-header">
-            <div><h2>IP Ban Yönetimi</h2><p>Kalıcı uygulama banları</p></div>
-            <span class="badge">AKTİF</span>
+            <div><h2>IP Ban Yönetimi</h2><p>Yalnızca kayıt tutar, ağ trafiğini engellemez</p></div>
+            <span class="badge">KAYIT</span>
           </header>
+          <!-- ML ve kural motorunun ban önerileri; altında kayıtlı banlar -->
+          <div class="recommendation-list" id="recommendationList"></div>
           <div class="ban-list" id="banList"></div>
         </article>
       </section>
 
+      <!-- Şüpheli davranışlar tablosu -->
       <article class="panel events-panel" id="events">
         <header class="panel-header">
           <div><h2>Şüpheli Davranışlar</h2><p>Şüpheli girişler ve güvenlik olayları IP başına özetlenir</p></div>
@@ -72,7 +78,7 @@
         </header>
         <div class="table-scroll">
           <table>
-            <thead><tr><th>IP</th><th>Tespit özeti</th><th>Kaynaklar</th><th>Son alarm</th></tr></thead>
+            <thead><tr><th>IP / Adres</th><th>Tespit özeti</th><th>Kaynaklar</th><th>Son alarm</th></tr></thead>
             <tbody id="eventRows"></tbody>
           </table>
         </div>
@@ -80,6 +86,7 @@
     </main>
   </div>
 
+  <!-- Satıra tıklanınca açılan detay paneli -->
   <div class="drawer-backdrop" id="drawerBackdrop" aria-hidden="true">
     <section class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
       <header>
@@ -91,6 +98,7 @@
     </section>
   </div>
 
+  <!-- Kısa bildirim -->
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/app.js"></script>
 </body>
