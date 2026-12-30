@@ -1,0 +1,1 @@
+"""Lightweight endpoint telemetry agent."""

@@ -1,12 +1,14 @@
 """Ham log satırlarını ortak bir sözlük biçimine çevirir."""
 
-from datetime import datetime, timedelta
+import json
+from datetime import datetime, timedelta, timezone
 
 from config import LOG_YEARS
 from ip_utils import normalize_ip
 
 from .regex_patterns import (
     ANDROID_PATTERN,
+    APACHE_ACCESS_PATTERN,
     APACHE_CLIENT_PATTERN,
     APACHE_PATTERN,
     BGL_PATTERN,
@@ -45,7 +47,8 @@ MAX_YEAR_LOOKBACK = 8
 # Adı "_" ile başlayan fonksiyonlar yalnızca bu dosyanın içinde kullanılır.
 # Parametrelerdeki "*" sonrası değerler adıyla verilmek zorundadır (source=... gibi).
 def _build_log(service, timestamp, level, event, message, *, source=None,
-               username=None, port=None, component=None, repeat=1):
+               username=None, port=None, component=None, repeat=1, request_uri=None,
+               http_method=None, http_status=None, response_bytes=None, protocol=None):
     """Tüm ayrıştırıcıların döndürdüğü ortak kaydı oluşturur.
 
     source bir IP ise "ip", değilse (ör. DNS adı) "remote_host" alanına yazılır.
@@ -65,6 +68,11 @@ def _build_log(service, timestamp, level, event, message, *, source=None,
         "message": message.strip(),
         "component": component,
         "repeat": repeat,
+        "request_uri": request_uri,
+        "http_method": http_method,
+        "http_status": http_status,
+        "response_bytes": response_bytes,
+        "protocol": protocol,
     }
 
 
@@ -188,6 +196,37 @@ def _apache_client(message, has_port):
 
 
 def parse_apache(line, year=None):
+    access_match = APACHE_ACCESS_PATTERN.match(line)
+    if access_match:
+        timestamp = datetime.strptime(
+            access_match.group("timestamp"), "%d/%b/%Y:%H:%M:%S %z"
+        ).astimezone(timezone.utc).replace(tzinfo=None)
+        status = int(access_match.group("status"))
+        status_event = {
+            401: "http_unauthorized",
+            403: "forbidden_access",
+            404: "http_not_found",
+            500: "http_internal_error",
+            503: "http_unavailable",
+        }
+        event = status_event.get(status, "http_request")
+        method, uri, protocol = (
+            access_match.group("method"),
+            access_match.group("uri"),
+            access_match.group("protocol"),
+        )
+        message = f'{method} {uri} HTTP/{protocol or "?"} {status}'
+        return _build_log(
+            "apache", timestamp, "WARNING" if status >= 400 else "INFO",
+            event, message, source=access_match.group("client"),
+            request_uri=uri, http_method=method, http_status=status,
+            response_bytes=(
+                int(access_match.group("bytes"))
+                if access_match.group("bytes") != "-" else 0
+            ),
+            protocol=protocol,
+        )
+
     match = APACHE_PATTERN.match(line)
     if not match:
         return None
@@ -397,6 +436,28 @@ def parse_bgl(line, year=None):
     )
 
 
+def _parse_json_event(line, log_type):
+    """Parse normalized JSON Lines telemetry while retaining source-specific fields."""
+    data = json.loads(line)
+    if not isinstance(data, dict) or not isinstance(data.get("timestamp"), str):
+        return None
+    if not isinstance(data.get("event"), str):
+        return None
+    timestamp = datetime.fromisoformat(data["timestamp"].replace("Z", "+00:00"))
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.astimezone(timezone.utc).replace(tzinfo=None)
+    log = dict(data)
+    log["service"] = str(data.get("service") or log_type).lower()
+    log["timestamp"] = timestamp
+    log["level"] = str(data.get("level") or "INFO").upper()
+    log["message"] = str(data.get("message") or data["event"])
+    repeat = int(data.get("repeat") or 1)
+    if not 1 <= repeat <= 10000:
+        return None
+    log["repeat"] = repeat
+    return log
+
+
 # Log türü -> o türü ayrıştıran fonksiyon. Yeni bir tür eklemek için buraya yazılır.
 PARSERS = {
     "ssh": parse_ssh,
@@ -411,11 +472,17 @@ PARSERS = {
 
 def parse_line(log_type, line):
     """Satırı ayrıştırır; biçimi tanınmayan veya tarihi geçersiz satırda None döndürür."""
+    stripped = line.strip()
+    if stripped.startswith("{"):
+        try:
+            return _parse_json_event(stripped, log_type)
+        except (ValueError, TypeError):
+            return None
     parse = PARSERS.get(log_type)
     if parse is None:
         return None
     try:
-        return parse(line.strip(), year=LOG_YEARS.get(log_type))
+        return parse(stripped, year=LOG_YEARS.get(log_type))
     # strptime geçersiz tarihte ValueError verir. Tek bozuk satır tüm analizi
     # durdurmasın diye satır "eşleşmedi" sayılır.
     except ValueError:

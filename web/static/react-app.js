@@ -17,6 +17,220 @@
       content);
   }
 
+  function TelemetryPage() {
+    const [summary, setSummary] = useState({});
+    const [agents, setAgents] = useState([]);
+    const [events, setEvents] = useState([]);
+    const [agentFilter, setAgentFilter] = useState("");
+    const [protocolFilter, setProtocolFilter] = useState("");
+    const [severityFilter, setSeverityFilter] = useState("");
+    const [searchFilter, setSearchFilter] = useState("");
+    const [autoRefresh, setAutoRefresh] = useState(true);
+    const [error, setError] = useState("");
+    const inFlight = useRef(false);
+
+    useEffect(() => {
+      let active = true;
+      async function refresh() {
+        if (inFlight.current) return;
+        inFlight.current = true;
+        try {
+          const query = new URLSearchParams({ limit: "250" });
+          if (agentFilter) query.set("agent_id", agentFilter);
+          if (protocolFilter) query.set("protocol", protocolFilter);
+          if (severityFilter) query.set("severity", severityFilter);
+          if (searchFilter) query.set("search", searchFilter);
+          const [nextSummary, nextAgents, nextEvents] = await Promise.all([
+            request("/api/telemetry/summary"),
+            request("/api/telemetry/agents"),
+            request(`/api/telemetry/events?${query}`),
+          ]);
+          if (active) {
+            setSummary(nextSummary);
+            setAgents(nextAgents.items);
+            setEvents(nextEvents.items);
+            setError("");
+          }
+        } catch (requestError) {
+          if (active) setError(`Canlı telemetri alınamadı: ${requestError.message}`);
+        } finally {
+          inFlight.current = false;
+        }
+      }
+      refresh();
+      const timer = autoRefresh ? window.setInterval(refresh, 4000) : null;
+      return () => {
+        active = false;
+        if (timer) window.clearInterval(timer);
+      };
+    }, [agentFilter, autoRefresh, protocolFilter, searchFilter, severityFilter]);
+
+    const networkEvents = events.filter(item => item.event_type === "network");
+    const alertItems = events.flatMap(item => (item.alerts || []).map(alert => ({
+      ...alert,
+      protocol: item.protocol,
+      process_name: item.process_name,
+      remote_ip: item.remote_ip,
+    })));
+    const formatTime = value => value ? new Date(value).toLocaleString("tr-TR") : "—";
+    const formatNumber = value => Number(value || 0).toLocaleString("tr-TR");
+    const refreshControl = h(
+      "label",
+      { className: "telemetry-refresh" },
+      h("input", {
+        type: "checkbox",
+        checked: autoRefresh,
+        onChange: event => setAutoRefresh(event.target.checked),
+      }),
+      "4 sn otomatik yenile",
+    );
+    const agentRows = agents.map(agent => h(
+      "tr",
+      { key: agent.agent_id },
+      h("td", null, agent.hostname),
+      h("td", null, agent.os),
+      h("td", null, h(
+        "span",
+        { className: `agent-status ${agent.online ? "online" : "offline"}` },
+        agent.status,
+      )),
+      h("td", null, formatTime(agent.last_seen)),
+      h("td", null, formatNumber(agent.event_count)),
+    ));
+    const agentBody = agentRows.length
+      ? agentRows
+      : h("tr", null, h("td", { colSpan: 5, className: "empty" }, "Henüz ajan heartbeat'i alınmadı"));
+    const agentTable = h(
+      "div",
+      { className: "table-scroll" },
+      h(
+        "table",
+        { className: "report-table telemetry-agent-table" },
+        h("thead", null, h("tr", null,
+          h("th", null, "Hostname"),
+          h("th", null, "İşletim Sistemi"),
+          h("th", null, "Durum"),
+          h("th", null, "Son Görülme"),
+          h("th", null, "Olay"),
+        )),
+        h("tbody", null, agentBody),
+      ),
+    );
+    const filters = h(
+      "div",
+      { className: "event-filters telemetry-filters" },
+      h("label", null, "Ajan", h("select", {
+        value: agentFilter,
+        onChange: event => setAgentFilter(event.target.value),
+      },
+      h("option", { value: "" }, "Tüm ajanlar"),
+      ...agents.map(agent => h("option", { key: agent.agent_id, value: agent.agent_id }, agent.agent_id)))),
+      h("label", null, "Protokol", h("select", {
+        value: protocolFilter,
+        onChange: event => setProtocolFilter(event.target.value),
+      },
+      h("option", { value: "" }, "Tümü"),
+      h("option", { value: "TCP" }, "TCP"),
+      h("option", { value: "UDP" }, "UDP"))),
+      h("label", null, "Seviye", h("select", {
+        value: severityFilter,
+        onChange: event => setSeverityFilter(event.target.value),
+      },
+      h("option", { value: "" }, "Tüm seviyeler"),
+      ...["critical", "high", "medium", "low"].map(value => h("option", { key: value, value }, value)))),
+      h("label", null, "Metin ara", h("input", {
+        type: "search",
+        value: searchFilter,
+        maxLength: 200,
+        placeholder: "IP, host, süreç…",
+        onChange: event => setSearchFilter(event.target.value),
+      })),
+    );
+    const networkRows = networkEvents.map((item, index) => h(
+      "tr",
+      { key: `${item.agent_id}-${item.timestamp}-${index}` },
+      h("td", null, formatTime(item.timestamp)),
+      h("td", null, `${item.agent_id} / ${item.hostname}`),
+      h("td", { className: "ip" }, `${item.local_ip}:${item.local_port ?? "—"}`),
+      h("td", { className: "ip" }, `${item.remote_ip}:${item.remote_port ?? "—"}`),
+      h("td", null, item.protocol),
+      h("td", null, `${item.process_name || "—"} / ${item.pid ?? "—"}`),
+      h("td", null, item.status || "—"),
+      h("td", null, h(
+        "span",
+        { className: `severity-badge severity-${item.severity}` },
+        item.severity,
+      )),
+    ));
+    const networkBody = networkRows.length
+      ? networkRows
+      : h("tr", null, h(
+        "td",
+        { colSpan: 8, className: "empty" },
+        error ? "Veri bağlantısı kurulamadı." : "Filtrelerle eşleşen ağ olayı bulunamadı.",
+      ));
+    const networkTable = h(
+      "div",
+      { className: "table-scroll" },
+      h(
+        "table",
+        { className: "report-table telemetry-network-table" },
+        h("thead", null, h("tr", null,
+          h("th", null, "Zaman"),
+          h("th", null, "Ajan / Host"),
+          h("th", null, "Kaynak IP:Port"),
+          h("th", null, "Hedef IP:Port"),
+          h("th", null, "Protokol"),
+          h("th", null, "Süreç / PID"),
+          h("th", null, "Durum"),
+          h("th", null, "Seviye"),
+        )),
+        h("tbody", null, networkBody),
+      ),
+    );
+    const alertRows = alertItems.map(alert => h(
+      "article",
+      { className: "telemetry-alert", key: alert.id },
+      h("div", null,
+        h("strong", null, alert.type),
+        h("span", { className: `severity-badge severity-${alert.severity}` }, alert.severity)),
+      h("p", null, alert.message),
+      h("small", null, `${alert.hostname} · ${alert.agent_id} · ${formatTime(alert.timestamp)}${alert.ip || alert.remote_ip ? ` · ${alert.ip || alert.remote_ip}` : ""}`),
+    ));
+    const alertList = h(
+      "div",
+      { className: "telemetry-alert-list" },
+      alertRows.length
+        ? alertRows
+        : h("div", { className: "empty" }, error ? "Uyarılar yüklenemedi." : "Telemetri uyarısı yok"),
+    );
+
+    return h(
+      "div",
+      { className: "telemetry-page" },
+      h("header", { className: "page-header" },
+        h("div", null,
+          h("p", { className: "breadcrumb" }, "Sentinel SOC / Canlı Telemetri"),
+          h("h1", null, "Canlı Telemetri"),
+          h("p", { className: "page-description" }, "Endpoint agent akışı · statik log analizinden ayrı")),
+        refreshControl),
+      error && h("div", { className: "telemetry-error", role: "alert" }, error),
+      h("section", { className: "metrics telemetry-metrics" },
+        h("article", { className: "metric" }, h("span", null, "Aktif Ajan"), h("strong", null, formatNumber(summary.active_agents))),
+        h("article", { className: "metric" }, h("span", null, "Telemetri Olayı"), h("strong", null, formatNumber(summary.total_events))),
+        h("article", { className: "metric" }, h("span", null, "Telemetri Uyarısı"), h("strong", null, formatNumber(summary.telemetry_alerts))),
+        h("article", { className: "metric" }, h("span", null, "Son Güncelleme"), h("strong", { className: "telemetry-last-updated" }, formatTime(summary.last_updated)))),
+      Panel("Bağlı Ajanlar", "Heartbeat üzerinden çevrimiçi durumu", agentTable),
+      Panel(
+        "Endpoint Ağ Telemetrisi",
+        "Yalnızca canlı endpoint olayları · mevcut statik analiz sayaçlarından ayrı",
+        h("div", null, filters, networkTable),
+        h("span", { className: "badge" }, `${networkEvents.length} AĞ OLAYI`),
+      ),
+      Panel("Telemetri Alarm Akışı", "Endpoint ve log satırı telemetrisinden üretilen uyarılar", alertList),
+    );
+  }
+
   function AttemptChart(intervals) {
     const ordered = [...intervals].sort((left, right) => left.interval.localeCompare(right.interval));
     const width = 640;
@@ -356,6 +570,7 @@
 
     const navButtons = [
       ["overview", "◫ Genel Bakış"],
+      ["telemetry", "◉ Canlı Telemetri"],
       ["bans", "⊘ IP Ban Yönetimi"],
       ["incidents", "! Alert / Incident"],
       ["audit", "≡ Audit Log"],
@@ -372,9 +587,9 @@
         h("span", null, "Sentinel SOC", h("small", null, "Security Operations"))),
       h("nav", null,
         h("p", { className: "nav-label" }, "Monitoring"),
-        navButtons.slice(0, 2),
+        navButtons.slice(0, 3),
         h("p", { className: "nav-label" }, "Operations"),
-        navButtons.slice(2)),
+        navButtons.slice(3)),
       h("button", {
         className: "theme-toggle",
         onClick: () => setTheme(theme === "dark" ? "light" : "dark"),
@@ -469,6 +684,8 @@
               h("span", null, `${pageNumber} / ${pageCount}`),
               h("button", { className: "button", disabled: pageNumber === pageCount, onClick: () => setPageNumber(pageNumber + 1) }, "Sonraki"))),
           h("span", { className: "badge" }, `${filteredReports.length} RAPOR`)));
+    } else if (page === "telemetry") {
+      content = h(TelemetryPage);
     } else if (page === "incidents") {
       const incidentCards = incidents.map(item =>
         h("article", { className: "incident-card", key: item.id },

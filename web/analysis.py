@@ -109,6 +109,7 @@ def build_security_report(source_title, logs, detector):
             ]
             item["activities"] = sorted(group["activities"], key=lambda activity: activity["timestamp"])
         report.append(item)
+    report.extend(detector.rule_alerts)
     return report
 
 

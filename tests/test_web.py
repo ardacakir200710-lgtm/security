@@ -173,10 +173,32 @@ class AnalysisTests(TemporaryDirectoryTest):
         }
         detector = Detector()
         detector.analyze(log)
-        report, = build_security_report("Apache", [log], detector)
+        report = build_security_report("Apache", [log], detector)
+        report = next(item for item in report if item["type"] == "http_unauthorized")
 
         self.assertEqual(report["risk_score"], 67)
         self.assertEqual(report["severity"], "high")
+
+    def test_additional_rule_alerts_are_in_security_report(self):
+        logs = [
+            {
+                "event": "http_unauthorized",
+                "service": "apache",
+                "ip": "198.51.100.10",
+                "remote_host": None,
+                "timestamp": datetime(2026, 1, 1, 10, 0, second),
+                "repeat": 1,
+                "level": "WARNING",
+                "message": "GET /private 401",
+            }
+            for second in range(10)
+        ]
+        detector = Detector()
+        for log in logs:
+            detector.analyze(log)
+
+        report = build_security_report("Apache", logs, detector)
+        self.assertIn("credential_attack", {item["type"] for item in report})
 
     def test_every_public_brute_force_ip_is_recommended(self):
         status, _ = self.run_analysis({title: LOG_FILES[title] for title in ("OpenSSH", "Linux")})
@@ -221,6 +243,17 @@ class EventBrokerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             self.assertIn("resync", await anext(stream))
             await stream.aclose()
+
+    async def test_close_ends_all_streams_without_cancelling_request(self):
+        broker = EventBroker()
+        stream = broker.stream()
+        self.assertEqual(await anext(stream), ": connected\n\n")
+
+        broker.close()
+
+        with self.assertRaises(StopAsyncIteration):
+            await anext(stream)
+        self.assertEqual(broker._subscribers, set())
 
 
 if __name__ == "__main__":

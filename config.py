@@ -34,8 +34,8 @@ LOG_FILES = {
 LOG_YEARS = {"linux": 2005}
 
 # 127.0.0.1 yalnızca bu bilgisayardan erişim demektir.
-HOST = "127.0.0.1"
-PORT = 8080
+HOST = os.environ.get("SENTINEL_HOST", "127.0.0.1")
+PORT = int(os.environ.get("SENTINEL_PORT", "8080"))
 
 # Panelin yanıt vereceği Host başlıkları (DNS rebinding koruması).
 ALLOWED_HOSTS = [
@@ -45,3 +45,5 @@ ALLOWED_HOSTS = [
 ]
 # Tanımlanırsa panel HTTP Basic ile parola ister (kullanıcı adı serbesttir).
 PANEL_PASSWORD = os.environ.get("SENTINEL_PASSWORD", "")
+# Telemetry ingest writes are disabled until an API key is configured.
+TELEMETRY_API_KEY = os.environ.get("SENTINEL_TELEMETRY_API_KEY", "")

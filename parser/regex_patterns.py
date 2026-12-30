@@ -15,6 +15,12 @@ SYSLOG_PATTERN = re.compile(
 APACHE_PATTERN = re.compile(
     r"^\[(?P<timestamp>[^\]]+)\]\s+\[(?:(?P<module>\w*):)?(?P<level>\w+)\]\s+(?P<message>.*)$"
 )
+# Apache/Nginx combined access log (combined-log suffix fields are optional).
+APACHE_ACCESS_PATTERN = re.compile(
+    r'^(?P<client>\S+)\s+\S+\s+\S+\s+\[(?P<timestamp>[^\]]+)\]\s+'
+    r'"(?P<method>[A-Z]+)\s+(?P<uri>\S+)(?:\s+HTTP/(?P<protocol>[\d.]+))?"\s+'
+    r'(?P<status>\d{3})\s+(?P<bytes>\d+|-)(?:\s+".*")?(?:\s+".*")?$'
+)
 # Örnek: 081109 203615 148 INFO dfs.DataNode$PacketResponder: PacketResponder 1 ...
 # (yılAyGün saatDakikaSaniye süreçNo seviye bileşen: mesaj)
 HDFS_PATTERN = re.compile(

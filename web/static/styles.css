@@ -538,6 +538,33 @@ tbody .empty-row:hover { background: none; }
 .severity-high { color: var(--amber); background: rgba(246,196,83,.12); }
 .severity-medium { color: var(--cyan); background: rgba(66,197,245,.12); }
 .severity-low { color: var(--green); background: rgba(54,211,153,.12); }
+.telemetry-page { display: grid; gap: 16px; }
+.telemetry-page .page-header { margin-bottom: 0; }
+.telemetry-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; }
+.telemetry-last-updated { font-size: 15px !important; overflow-wrap: anywhere; }
+.telemetry-refresh { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 11px; font-weight: 700; }
+.telemetry-refresh input { accent-color: var(--cyan); }
+.telemetry-filters label { min-width: 150px; }
+.telemetry-filters label:last-child { flex: 1; }
+.telemetry-filters label:last-child input { width: 100%; }
+.telemetry-network-table { min-width: 1050px; }
+.telemetry-agent-table { min-width: 700px; }
+.agent-status { display: inline-flex; padding: 4px 8px; border-radius: 99px; font-size: 10px; font-weight: 800; text-transform: uppercase; }
+.agent-status.online { color: var(--green); background: rgba(54,211,153,.12); }
+.agent-status.offline { color: var(--muted); background: var(--surface-raised); }
+.telemetry-alert-list { display: grid; gap: 8px; max-height: 430px; overflow: auto; padding: 12px 14px; }
+.telemetry-alert { padding: 12px; background: var(--surface-soft); border: 1px solid var(--border); border-radius: 10px; }
+.telemetry-alert > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.telemetry-alert p { margin: 7px 0; color: var(--text); overflow-wrap: anywhere; }
+.telemetry-alert small { color: var(--muted); }
+.telemetry-error { padding: 11px 14px; color: var(--red); background: rgba(251,113,133,.1); border: 1px solid rgba(251,113,133,.3); border-radius: 9px; }
+@media (max-width: 1050px) {
+  .telemetry-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .telemetry-page .page-header { align-items: flex-start; flex-direction: column; }
+  .telemetry-metrics { grid-template-columns: 1fr 1fr; }
+}
 .table-detail-button { min-height: 32px; padding: 5px 9px; }
 .ml-metrics { margin-bottom: 16px; }
 .ml-anomaly-list { max-height: 560px; overflow: auto; padding: 12px 14px; }

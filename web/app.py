@@ -1,14 +1,15 @@
 import asyncio
+import hmac
 import json
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from config import (
     ALLOWED_HOSTS, AUDIT_FILE, BANS_FILE, FEEDBACK_FILE, INCIDENTS_FILE,
-    LOG_FILES, MODEL_REGISTRY_FILE, STATIC_DIR,
+    LOG_FILES, MODEL_REGISTRY_FILE, STATIC_DIR, TELEMETRY_API_KEY,
 )
 from ip_utils import is_bannable_ip, normalize_ip
 from ml import LogAnomalyModel
@@ -20,6 +21,7 @@ from .events import EventBroker
 from .incidents import INCIDENT_STATUSES, IncidentStore
 from .ops import AuditStore, FeedbackStore, ModelRegistry
 from .security import protect_panel
+from .telemetry import MAX_BODY_SIZE, TelemetryError, TelemetryStore
 
 # Web sunucusu ve API adresleri. Asıl iş analysis, bans, events ve security modüllerindedir.
 app = FastAPI(title="Sentinel Security Operations")
@@ -37,6 +39,7 @@ incident_store = IncidentStore(INCIDENTS_FILE)
 audit_store = AuditStore(AUDIT_FILE)
 feedback_store = FeedbackStore(FEEDBACK_FILE)
 model_registry = ModelRegistry(MODEL_REGISTRY_FILE)
+telemetry_store = TelemetryStore()
 # asyncio görevleri yalnızca zayıf referansla tutar; bitene kadar burada saklanırlar.
 background_tasks = set()
 
@@ -65,6 +68,69 @@ async def analyze(retrain: bool = False):
     background_tasks.add(task)
     task.add_done_callback(background_tasks.discard)
     return {"accepted": True}
+
+
+@app.post("/api/telemetry/ingest", status_code=202)
+async def ingest_telemetry(
+    request: Request,
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+):
+    if not TELEMETRY_API_KEY:
+        raise HTTPException(503, "Telemetry ingest is disabled: configure SENTINEL_TELEMETRY_API_KEY")
+    if not hmac.compare_digest(
+        x_api_key.encode("utf-8"), TELEMETRY_API_KEY.encode("utf-8")
+    ):
+        raise HTTPException(401, "Invalid telemetry API key")
+    content_length = request.headers.get("content-length")
+    if content_length:
+        if not content_length.isdecimal():
+            raise HTTPException(400, "Invalid Content-Length")
+        if int(content_length) > MAX_BODY_SIZE:
+            raise HTTPException(413, "Payload 1 MiB sınırını aşıyor")
+    raw_body = bytearray()
+    async for chunk in request.stream():
+        if len(raw_body) + len(chunk) > MAX_BODY_SIZE:
+            raise HTTPException(413, "Payload 1 MiB sınırını aşıyor")
+        raw_body.extend(chunk)
+    try:
+        payload = json.loads(raw_body)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(400, "Payload geçerli JSON değil") from exc
+    try:
+        return telemetry_store.ingest_batch(payload)
+    except TelemetryError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+
+
+@app.get("/api/telemetry/summary")
+def telemetry_summary():
+    return telemetry_store.summary()
+
+
+@app.get("/api/telemetry/events")
+def telemetry_events(
+    agent_id: str = Query(None, max_length=128),
+    protocol: str = Query(None, max_length=8),
+    severity: str = Query(None, max_length=16),
+    search: str = Query(None, max_length=200),
+    limit: int = Query(200, ge=1, le=500),
+):
+    if protocol and protocol.upper() not in {"TCP", "UDP"}:
+        raise HTTPException(422, "protocol TCP veya UDP olmalıdır")
+    if severity and severity.lower() not in {"low", "medium", "high", "critical"}:
+        raise HTTPException(422, "Geçersiz severity filtresi")
+    return telemetry_store.events(
+        agent_id=agent_id,
+        protocol=protocol,
+        severity=severity,
+        search=search,
+        limit=limit,
+    )
+
+
+@app.get("/api/telemetry/agents")
+def telemetry_agents():
+    return telemetry_store.agents()
 
 
 # Ban işlemleri diske yazar; "def" olduklarında FastAPI onları olay döngüsü dışında çalıştırır.

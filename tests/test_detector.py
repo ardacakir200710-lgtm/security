@@ -72,6 +72,68 @@ class AttackDetectionTests(unittest.TestCase):
         })
         self.assertEqual(detector.attack_types["application_disruption"], 2)
 
+    def test_additional_rules_cover_web_network_egress_and_file_activity(self):
+        detector = Detector()
+
+        def send(event, second, **fields):
+            detector.analyze({
+                "service": "telemetry",
+                "event": event,
+                "timestamp": START + timedelta(seconds=second),
+                "message": event,
+                "repeat": 1,
+                **fields,
+            })
+
+        for second in range(10):
+            send("http_unauthorized", second, ip="198.51.100.10")
+        for index in range(20):
+            send(
+                "http_not_found", index, ip="198.51.100.11",
+                request_uri=f"/missing/{index}",
+            )
+        send(
+            "http_request", 20, ip="198.51.100.12",
+            request_uri="/?q=union%20select%20x",
+        )
+        send(
+            "process_network_connection", 21, host="workstation-1",
+            process_name="unknown-app", destination_ip="203.0.113.8",
+            destination_known=False,
+        )
+        send(
+            "http_exploit_attempt", 21, ip="198.51.100.15",
+            message="WAF blocked request",
+        )
+        send(
+            "network_egress", 22, host="server-1",
+            bytes_sent=100 * 1024 * 1024,
+        )
+        for _ in range(100):
+            send("network_connection", 0, ip="198.51.100.13")
+        for _ in range(121):
+            send("http_request", 0, ip="198.51.100.14")
+        for second in range(30):
+            send(
+                "file_change", second, host="workstation-2",
+                process_name="unknown-app",
+            )
+
+        self.assertEqual(
+            {alert["type"] for alert in detector.rule_alerts},
+            {
+                "credential_attack",
+                "web_scanning",
+                "web_exploit_attempt",
+                "possible_command_and_control",
+                "possible_data_exfiltration",
+                "network_scan",
+                "http_flood",
+                "possible_ransomware",
+            },
+        )
+        self.assertEqual(detector.attack_types["web_exploit_attempt"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

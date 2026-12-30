@@ -20,13 +20,16 @@ class EventBroker:
         # Her abone, (olay döngüsü, kuyruk) ikilisidir: bağlı her tarayıcı sekmesi bir abonedir.
         self._subscribers = set()
         self._lock = Lock()
+        self._closed = False
 
     def publish(self, event_type, **data):
         """Herhangi bir iş parçacığından çağrılabilir."""
-        payload = _encode(event_type, **data)
         with self._lock:
+            if self._closed or not self._subscribers:
+                return
             # Kopya üzerinde gezilir; döngü sırasında abone eklenip çıkarılması sorun yaratmaz.
             subscribers = list(self._subscribers)
+        payload = _encode(event_type, **data)
         for subscriber in subscribers:
             loop, queue = subscriber
             try:
@@ -34,6 +37,25 @@ class EventBroker:
                 # değildir, bu yüzden ekleme işi olay döngüsüne devredilir.
                 loop.call_soon_threadsafe(self._offer, queue, payload)
             except RuntimeError:  # İstemcinin olay döngüsü kapanmış.
+                self._remove(subscriber)
+
+    @staticmethod
+    def _close_queue(queue):
+        while not queue.empty():
+            queue.get_nowait()
+        queue.put_nowait(None)
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            subscribers = list(self._subscribers)
+        for subscriber in subscribers:
+            loop, queue = subscriber
+            try:
+                loop.call_soon_threadsafe(self._close_queue, queue)
+            except RuntimeError:
                 self._remove(subscriber)
 
     @staticmethod
@@ -54,12 +76,16 @@ class EventBroker:
         queue = asyncio.Queue(maxsize=SUBSCRIBER_QUEUE_SIZE)
         subscriber = (asyncio.get_running_loop(), queue)
         with self._lock:
+            if self._closed:
+                return
             self._subscribers.add(subscriber)
         try:
             yield ": connected\n\n"
             while True:
                 try:
                     payload = await asyncio.wait_for(queue.get(), timeout=KEEPALIVE_SECONDS)
+                    if payload is None:
+                        return
                     # SSE biçimi: her olay "data: " ile başlar ve boş bir satırla biter.
                     yield f"data: {payload}\n\n"
                 except asyncio.TimeoutError:

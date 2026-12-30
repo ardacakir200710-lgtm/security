@@ -88,6 +88,28 @@ class ApacheTests(unittest.TestCase):
         self.assertEqual((log["event"], log["ip"], log["port"], log["level"]), ("forbidden_access", "1.2.3.4", "55", "ERROR"))
         self.assertEqual(parse_line("apache", prefix + "[client 2001:db8::1:55] x")["ip"], "2001:db8::1")
 
+    def test_access_log_extracts_uri_status_and_bytes(self):
+        log = parse_line(
+            "apache",
+            '198.51.100.8 - - [30/Dec/2026:12:00:00 +0000] '
+            '"GET /private HTTP/1.1" 403 128 "-" "test-agent"',
+        )
+        self.assertEqual(
+            (log["event"], log["ip"], log["request_uri"], log["http_status"], log["response_bytes"]),
+            ("forbidden_access", "198.51.100.8", "/private", 403, 128),
+        )
+
+    def test_normalized_json_lines_preserve_telemetry_fields(self):
+        log = parse_line(
+            "linux",
+            '{"timestamp":"2026-12-30T12:00:00Z","event":"network_egress",'
+            '"host":"server-1","bytes_sent":1024}',
+        )
+        self.assertEqual(
+            (log["service"], log["event"], log["host"], log["bytes_sent"]),
+            ("linux", "network_egress", "server-1", 1024),
+        )
+
 
 class LinuxTests(unittest.TestCase):
     def test_hostname_source_is_kept(self):
