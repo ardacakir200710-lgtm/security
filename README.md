@@ -16,9 +16,10 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Panel: http://127.0.0.1:8080. ML modeli her analizde otomatik eğitilir.
-Kalıcı pickle/joblib model yükleme güvenlik nedeniyle kullanılmaz; analizlerde
-güvenilir kaynak loglarından model bellekte eğitilir.
+Panel: http://127.0.0.1:8080. ML modeli ilk analizde eğitilip
+`data/models/log_anomaly.npz` dosyasına kaydedilir; loglar değişmedikçe sonraki
+analizler bu modeli kullanır. Dosya yalnızca sayı ve metin dizileri içerir;
+pickle/joblib güvenlik nedeniyle kullanılmaz.
 
 ## Özellikler
 
@@ -57,12 +58,22 @@ güvenilir kaynak loglarından model bellekte eğitilir.
 - **Testler:** `pip install -r requirements-dev.txt`, ardından `python -m unittest`.
   Canlı log entegrasyon testleri gerçek servis veya ağ kullanmadan
   `agent.log_simulator` tarafından üretilen biçimleri kullanır.
-- **Modeli yeniden eğitme:** Ayrıca gerekmez; model her analizde güncel loglarla eğitilir.
+- **Modeli yeniden eğitme:** `python -m ml` modeli eğitip kaydeder, sonraki analizler onu
+  kullanır. Loglar değişirse model zaten kendiliğinden yeniden eğitilir.
+  `POST /api/analyze?retrain=true` kayıtlı modeli yok sayıp yeniden eğitir.
 - **Bellek:** ML işleri `web/worker.py` ile ayrı ve kısa ömürlü bir süreçte çalışır.
   scikit-learn/scipy sunucuya yüklenmez, iş bitince belleğin tamamı geri verilir.
-- **Human-feedback eğitimi:** `POST /api/model/feedback-retrain`
+- **Geri bildirim:** Bulgu detayındaki "Beklenen" / "Beklenmeyen" düğmeleri veya
+  `POST /api/feedback`. Bir serviste iki etiketten de örnek varsa sonraki statik analiz bu
+  kayıtlarla model eğitir ve benzer bulguların yanında görüşünü gösterir. "Beklenen"
+  satırlara benzeyen nadir satırlar tek başına ban önerisi üretmez. Kural bulguları
+  gizlenmez, puanları değişmez.
+- **Geri bildirim modelinin ölçümü:** `POST /api/model/feedback-retrain`. Her mesaj, onu
+  görmemiş bir modelle tahmin edilir (çapraz doğrulama). Her sınıfta en az 2 farklı mesaj
+  yoksa ölçüm yapılmaz. Sayı dışında aynı olan mesajlar tek örnektir, son etiket geçerlidir.
 - **Model karşılaştırması:** `GET /api/model/compare`
-- **Model veri kalitesi/drift:** `GET /api/model/data-quality`
+- **Model veri kalitesi/drift:** `GET /api/model/data-quality`. Drift, her kaynağın zamana
+  göre eski ve yeni yarısını karşılaştırır; genel değer en çok değişen kaynağındır.
 - **Ban yönetimi:** `GET /api/bans`, `POST /api/bans/{ip}`, `DELETE /api/bans/{ip}`
 - **Incident yönetimi:** `GET /api/incidents`, `POST /api/incidents`,
   `PATCH /api/incidents/{id}`
@@ -76,6 +87,7 @@ güvenilir kaynak loglarından model bellekte eğitilir.
 2. **ML, IP davranışı:** Diğer adreslere göre olağandışı yoğun olan IP.
 3. **ML, nadir satır:** Logda çok seyrek görülen, aynı zamanda şüpheli bir olay üreten IP.
 
+Öneriler panelde **IP Ban Yönetimi** sayfasında nedenleriyle listelenir.
 Kural bulguları listede önce gelir. İç ağ adresleri ve alan adları önerilmez.
 
 ## Ek saldırı kuralları ve telemetri
@@ -301,7 +313,8 @@ python3 -m agent.telemetry_agent \
 `--log-file` tekrarlanabilir; Apache access logu da eklemek için
 `--log-file apache=/GERCEK/APACHE/ACCESS.LOG` verin. Elle başlatmada varsayılan
 dosyanın sonundan yeni satırları izlemektir; mevcut dosyayı baştan göndermek
-için `--from-start` ekleyin. `--simulate` tek batch gönderip çıkar; gerçek
+için `--from-start` ekleyin. Kurallar satırda yazan zamanı kullanır, okunma anını değil;
+saat dilimi yazmayan satırlar ajanın bildirdiği `utc_offset_minutes` ile UTC'ye çevrilir. `--simulate` tek batch gönderip çıkar; gerçek
 modlar `Ctrl+C` ile kapanır. Ajanın `--api-url` seçeneği backend adresini,
 `--agent-id` ise ajan kimliğini belirler. Ağ/süreç bilgileri işletim sisteminin
 izinlerine bağlıdır; PID/süreç adı bulunamayınca ajan yine de bağlantıyı gönderir.
@@ -322,4 +335,4 @@ reverse proxy üzerinden yapın; panel için ayrıca `SENTINEL_PASSWORD` kullan�
 - `SENTINEL_PASSWORD` ortam değişkeni tanımlanırsa panel parola ister. HTTP Basic
   parolayı şifrelemez; paneli ağa açacaksanız önüne HTTPS koyun.
 - Farklı bir alan adıyla erişim için `SENTINEL_ALLOWED_HOSTS` değerini virgülle ayırarak girin.
-- Kalıcı model dosyası pickle/joblib olarak yüklenmez; keyfi kod çalıştırma riski önlenir.
+- Kalıcı model dosyası pickle içermeyen `.npz` biçimindedir; değiştirilmiş bir dosya kod çalıştıramaz.

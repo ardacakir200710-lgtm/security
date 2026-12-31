@@ -9,7 +9,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from config import (
     ALLOWED_HOSTS, AUDIT_FILE, BANS_FILE, FEEDBACK_FILE, INCIDENTS_FILE,
-    LOG_FILES, MODEL_REGISTRY_FILE, STATIC_DIR, TELEMETRY_API_KEY,
+    LOG_FILES, MODEL_FILE, MODEL_REGISTRY_FILE, STATIC_DIR, TELEMETRY_API_KEY,
 )
 from ip_utils import is_bannable_ip, normalize_ip
 
@@ -31,11 +31,11 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # Bu üç nesne sunucu açılırken bir kez oluşturulur ve tüm istekler tarafından paylaşılır.
 broker = EventBroker()
-runner = WorkerAnalysisRunner(LOG_FILES, broker)
 ban_store = BanStore(BANS_FILE)
 incident_store = IncidentStore(INCIDENTS_FILE)
 audit_store = AuditStore(AUDIT_FILE)
 feedback_store = FeedbackStore(FEEDBACK_FILE)
+runner = WorkerAnalysisRunner(LOG_FILES, broker, MODEL_FILE, lambda: list(feedback_store.items))
 model_registry = ModelRegistry(MODEL_REGISTRY_FILE)
 telemetry_store = TelemetryStore()
 # asyncio görevleri yalnızca zayıf referansla tutar; bitene kadar burada saklanırlar.
@@ -58,7 +58,7 @@ async def status():
 
 @app.post("/api/analyze", status_code=202)
 async def analyze(retrain: bool = False):
-    """Analizi arka planda başlatır; retrain=true modeli de yeniden eğitir."""
+    """Analizi arka planda başlatır; retrain=true kayıtlı modeli kullanmadan yeniden eğitir."""
     if not runner.try_start():
         raise HTTPException(409, "Analiz zaten çalışıyor")
     # Analiz uzun sürdüğü için ayrı iş parçacığında çalışır; istemciye hemen yanıt verilir.
@@ -196,12 +196,12 @@ def feedback(
 def model_registry_status():
     items = list(reversed(model_registry.items))
     active_model = {
-        "id": "active-model-v6",
-        "version": "isolationforest-v6",
+        "id": "active-model-v7",
+        "version": "isolationforest-v7",
         "metrics": {
-            "precision": 0.0,
-            "recall": 0.0,
-            "false_positive_rate": 0.0,
+            "precision": None,
+            "recall": None,
+            "false_positive_rate": None,
         },
         "experiment": {"name": "active"},
         "notes": "Aktif model; human-feedback kayıtları geldikçe Precision/Recall ölçülür.",
@@ -215,7 +215,8 @@ def model_registry_status():
 
 @app.get("/api/model/compare")
 def compare_models():
-    items = model_registry.items
+    # Yeterli geri bildirim olmadığı için ölçülemeyen kayıtlar karşılaştırılamaz.
+    items = [item for item in model_registry.items if item["metrics"].get("precision") is not None]
     if len(items) < 2:
         return {"count": 0, "items": [], "winner": None}
     candidates = items[-2:]

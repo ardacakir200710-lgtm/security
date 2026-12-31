@@ -142,6 +142,41 @@ class TelemetryApiTests(unittest.TestCase):
         )
         self.assertEqual((items[0]["severity"], items[0]["risk_score"]), ("high", 73))
 
+    def test_old_log_read_at_once_does_not_become_brute_force(self):
+        # Saatlere yayılmış 10 hatalı parola, --from-start ile tek seferde okunur.
+        lines = [f"Dec 30 {hour:02}:00:00 host sshd[1]: Failed password for bob from 203.0.113.10 port 22 ssh2"
+                 for hour in range(10)]
+        items = self._ingest(self._log_batch("ssh", lines))
+        self.assertEqual([item["type"] for item in items], ["failed_login"])
+        self.assertEqual(self.client.get("/api/telemetry/summary").json()["telemetry_alerts"], 0)
+
+    def test_line_time_is_converted_with_agent_offset(self):
+        def times(log_type, line, **extra):
+            store = TelemetryStore()
+            store.ingest_batch([{**record, **extra} for record in self._log_batch(log_type, [line])])
+            entry, = store.events()["items"]
+            return entry["timestamp"], entry["received_at"]
+
+        windows = "2026-12-30 12:00:00, Info  CBS  Service started"
+        access = '192.0.2.1 - - [30/Dec/2026:12:00:00 +0300] "GET / HTTP/1.1" 200 1 "-" "x"'
+        self.assertEqual(times("windows", windows, utc_offset_minutes=180)[0], "2026-12-30T09:00:00+00:00")
+        # Dilimini kendisi yazan satırda ajanın farkı ikinci kez uygulanmaz.
+        self.assertEqual(times("apache", access, utc_offset_minutes=-300)[0], "2026-12-30T09:00:00+00:00")
+        self.assertEqual(
+            times("windows", windows)[0],
+            datetime(2026, 12, 30, 12).astimezone(timezone.utc).isoformat(timespec="seconds"))
+        # Saati bozuk cihazın yılı pencere hesabını taşırmasın diye okunma zamanı kullanılır.
+        for year in ("0001", "9999"):
+            timestamp, received_at = times("windows", windows.replace("2026", year), utc_offset_minutes=180)
+            self.assertEqual(timestamp[:10], received_at[:10])
+
+    def test_invalid_utc_offset_is_rejected(self):
+        record, = self._log_batch("windows", ["2026-12-30 12:00:00, Info  CBS  x"])
+        for value in (True, "180", 1440):
+            response = self.client.post(
+                "/api/telemetry/ingest", json={**record, "utc_offset_minutes": value}, headers=self.headers)
+            self.assertEqual(response.status_code, 422, value)
+
     def test_reverse_dns_warning_needs_ssh_correlation_in_live_stream(self):
         prefix = "Dec 30 12:00:00 host sshd[1]: "
         dns = prefix + (

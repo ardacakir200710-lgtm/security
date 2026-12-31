@@ -71,11 +71,16 @@ class WorkerAnalysisRunner(AnalysisRunner):
     """AnalysisRunner ile aynı arayüz; analiz alt süreçte yapılır, sonuçlar burada saklanır."""
 
     def run(self, retrain=False):
-        # Model her analizde alt süreçte baştan eğitildiği için retrain ayrıca bir şey değiştirmez.
         completed = False
         try:
             self._results, self._errors, self._fatal_error = {}, {}, None
-            for event in stream_worker("analyze", log_files=_encode_log_files(self._log_files)):
+            for event in stream_worker(
+                "analyze",
+                log_files=_encode_log_files(self._log_files),
+                model_path=str(self._model_path) if self._model_path else None,
+                feedback=self._feedback(),
+                retrain=retrain,
+            ):
                 event_type = event.pop("type")
                 if event_type == "analysis_complete":
                     completed = True
@@ -116,17 +121,18 @@ def _measure_quality(log_files):
     from ml import LogAnomalyModel
     from parser import parse_line
 
-    parsed = []
-    for log_type, path in log_files.values():
+    logs_by_source = {}
+    for title, (log_type, path) in log_files.items():
         try:
             with path.open("r", encoding="utf-8", errors="replace") as handle:
-                parsed.extend(log for log in (parse_line(log_type, line) for line in handle) if log)
+                logs_by_source[title] = [
+                    log for log in (parse_line(log_type, line) for line in handle) if log
+                ]
         except OSError:
             continue
-    midpoint = len(parsed) // 2
     return {
-        "quality": LogAnomalyModel.quality_metrics(parsed),
-        "drift": LogAnomalyModel.drift_metrics(parsed[:midpoint], parsed[midpoint:]),
+        "quality": LogAnomalyModel.quality_metrics([log for logs in logs_by_source.values() for log in logs]),
+        "drift": LogAnomalyModel.drift_over_time(logs_by_source),
     }
 
 
@@ -145,9 +151,10 @@ def main():
         for title, (log_type, path) in request.get("log_files", {}).items()
     }
     if request["job"] == "analyze":
-        runner = AnalysisRunner(log_files, broker)
+        runner = AnalysisRunner(
+            log_files, broker, request["model_path"], lambda: request["feedback"])
         runner.try_start()
-        runner.run()
+        runner.run(request["retrain"])
     elif request["job"] == "quality":
         broker.publish("result", result=_measure_quality(log_files))
     elif request["job"] == "feedback":

@@ -577,6 +577,23 @@ tbody .empty-row:hover { background: none; }
   .telemetry-page .page-header { align-items: flex-start; flex-direction: column; }
   .telemetry-metrics { grid-template-columns: 1fr 1fr; }
 }
+.sort-button { padding: 0; color: inherit; background: none; border: 0; font: inherit; letter-spacing: inherit; text-transform: inherit; }
+.sort-button:hover { color: var(--cyan); }
+.report-tag { display: table; margin: 4px 0 0; }
+.event-filters input[type="date"] { color-scheme: dark; }
+:root[data-theme="light"] .event-filters input[type="date"] { color-scheme: light; }
+.column-picker span { color: var(--muted); font-size: 11px; font-weight: 700; }
+.column-picker input { accent-color: var(--cyan); }
+.ban-recommendations { margin-bottom: 16px; }
+.ban-recommendations .ban-list { max-height: 420px; }
+.recommendation-kind { margin-left: 10px; }
+.reason-list { color: var(--muted); font-size: 11px; }
+.recommendation .reason-list { margin-bottom: 10px; color: inherit; }
+.incident-action { margin-right: 8px; }
+.feedback-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; color: var(--muted); font-size: 11px; }
+.feedback-actions .button { min-height: 30px; padding: 4px 10px; font-size: 11px; }
+.feedback-actions .button.selected { color: var(--cyan); border-color: var(--cyan); opacity: 1; cursor: default; }
+.feedback-opinion { color: var(--cyan); font-size: 11px; }
 .table-detail-button { min-height: 32px; padding: 5px 9px; }
 .ml-metrics { margin-bottom: 16px; }
 .ml-anomaly-list { max-height: 560px; overflow: auto; padding: 12px 14px; }

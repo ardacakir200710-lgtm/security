@@ -20,7 +20,8 @@ from parser import parse_line
 from web.analysis import AnalysisRunner, build_security_report
 from web.bans import BanStore
 from web.events import EventBroker
-from web.ops import AuditStore
+from web.incidents import IncidentStore
+from web.ops import AuditStore, FeedbackStore, ModelRegistry
 from web.worker import WorkerAnalysisRunner, data_quality, train_feedback
 
 
@@ -45,6 +46,14 @@ class ApiTests(TemporaryDirectoryTest):
         audit_patcher = mock.patch.object(web_app, "audit_store", AuditStore(self.directory / "audit.json"))
         audit_patcher.start()
         self.addCleanup(audit_patcher.stop)
+        for name, store in (
+            ("incident_store", IncidentStore(self.directory / "incidents.json")),
+            ("feedback_store", FeedbackStore(self.directory / "feedback.json")),
+            ("model_registry", ModelRegistry(self.directory / "registry.json")),
+        ):
+            store_patcher = mock.patch.object(web_app, name, store)
+            store_patcher.start()
+            self.addCleanup(store_patcher.stop)
         self.client = TestClient(web_app.app, base_url="http://127.0.0.1")
 
     def test_ban_lifecycle(self):
@@ -52,6 +61,19 @@ class ApiTests(TemporaryDirectoryTest):
         self.assertEqual(self.client.get("/api/bans").json()["count"], 1)
         self.assertEqual(self.client.delete("/api/bans/1.2.3.4").status_code, 200)
         self.assertEqual(self.client.delete("/api/bans/1.2.3.4").status_code, 404)
+
+    def test_feedback_is_passed_to_next_analysis(self):
+        query = {"label": "expected", "log_type": "ssh", "message": "session opened"}
+        self.assertEqual(self.client.post("/api/feedback", params=query).status_code, 200)
+        self.assertEqual([item["message"] for item in web_app.runner._feedback()], ["session opened"])
+
+    def test_unmeasured_models_are_not_compared(self):
+        measured = {"precision": 0.5, "recall": 0.5, "false_positive_rate": 0.1}
+        web_app.model_registry.register("a", measured)
+        web_app.model_registry.register("b", {**measured, "precision": None, "recall": None})
+        self.assertEqual(self.client.get("/api/model/compare").json()["count"], 0)
+        web_app.model_registry.register("c", {**measured, "recall": 0.9})
+        self.assertEqual(self.client.get("/api/model/compare").json()["winner"], "c")
 
     def test_rejected_addresses(self):
         for ip in ("abc", "127.0.0.1", "0.0.0.0", "::1"):
@@ -107,7 +129,7 @@ class RecordingBroker:
 class AnalysisTests(TemporaryDirectoryTest):
     def run_analysis(self, log_files):
         broker = RecordingBroker()
-        runner = AnalysisRunner(log_files, broker, self.directory / "model.joblib")
+        runner = AnalysisRunner(log_files, broker, self.directory / "model.npz")
         self.assertTrue(runner.try_start())
         runner.run()
         self.assertFalse(runner.status()["running"])
@@ -260,6 +282,51 @@ class WorkerTests(TemporaryDirectoryTest):
         self.assertEqual(status, json.loads(json.dumps(expected_status)))
         self.assertEqual(json.loads(json.dumps(events)), json.loads(json.dumps(expected_events)))
 
+    def test_worker_reuses_saved_model_until_retrain(self):
+        path = self.directory / "model.npz"
+        runner = WorkerAnalysisRunner({"Apache": LOG_FILES["Apache"]}, RecordingBroker(), path)
+
+        def analyze(**options):
+            self.assertTrue(runner.try_start())
+            runner.run(**options)
+            self.assertIsNone(runner.status()["analysis_error"])
+            return path.stat().st_mtime_ns, runner.status()["sources"]
+
+        first, results = analyze()
+        self.assertEqual(analyze(), (first, results))
+        retrained, retrained_results = analyze(retrain=True)
+        self.assertGreater(retrained, first)
+        self.assertEqual(retrained_results, results)
+
+    def test_feedback_changes_ban_recommendations_but_not_rule_findings(self):
+        # Olağan girişlerin arasında, genel IP'den gelen tek bir şüpheli satır.
+        path = self.directory / "ssh.log"
+        lines = [f"Dec 10 10:{i // 60:02}:{i % 60:02} h sshd[1]: Accepted publickey for bob from 10.0.0.5 port 22 ssh2"
+                 for i in range(300)]
+        lines.append("Dec 10 10:06:00 h sshd[1]: Invalid user oracle from 8.8.8.8")
+        path.write_text("\n".join(lines), encoding="utf-8")
+        log_files = {"SSH": ("ssh", path)}
+        plain = AnalysisRunner(log_files, RecordingBroker())
+        plain.try_start()
+        plain.run()
+        before = plain.status()["sources"]["SSH"]
+        self.assertEqual([item["ip"] for item in before["ban_recommendations"]], ["8.8.8.8"])
+
+        feedback = [
+            {"label": "expected", "log_type": "ssh", "message": "Invalid user oracle from 8.8.8.8"},
+            {"label": "unexpected", "log_type": "ssh", "message": "Failed password for root from 1.2.3.4 port 22 ssh2"},
+        ]
+        runner = WorkerAnalysisRunner(log_files, RecordingBroker(), feedback=lambda: feedback)
+        runner.try_start()
+        runner.run()
+        after = runner.status()["sources"]["SSH"]
+        self.assertEqual(after["ban_recommendations"], [])
+        self.assertTrue(any("feedback" in item for item in after["security_report"]))
+        without_opinion = [
+            {key: value for key, value in item.items() if key != "feedback"} for item in after["security_report"]
+        ]
+        self.assertEqual(without_opinion, before["security_report"])
+
     def test_worker_reports_fatal_error_and_can_run_again(self):
         runner = WorkerAnalysisRunner({"Yok": ("ssh", self.directory / "yok.log")}, RecordingBroker())
         for _ in range(2):
@@ -280,7 +347,8 @@ class WorkerTests(TemporaryDirectoryTest):
             {"label": label, "log_type": "ssh", "message": message}
             for label, message in (("expected", "session opened"), ("unexpected", "failed password"))
         ]
-        self.assertEqual(train_feedback(items)["ssh"]["samples"], 2)
+        metrics = train_feedback(items)["ssh"]
+        self.assertEqual((metrics["samples"], metrics["precision"]), (2, None))
         self.assertEqual(train_feedback([]), {})
 
     def test_server_does_not_load_ml_libraries(self):

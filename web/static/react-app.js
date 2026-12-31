@@ -25,6 +25,61 @@
       + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
   }
 
+  const SEVERITY_RANK = { low: 0, medium: 1, high: 2, critical: 3 };
+
+  // Şüpheli Davranışlar tablosunun kolonları; "required" olan gizlenemez.
+  const REPORT_COLUMNS = [
+    { key: "address", label: "IP / Adres", width: "19%", required: true },
+    { key: "summary", label: "Tespit özeti", width: "28%" },
+    { key: "source", label: "Kaynak", width: "13%" },
+    { key: "severity", label: "Önem", width: "10%" },
+    { key: "risk", label: "Risk", width: "8%" },
+    { key: "timestamp", label: "Son alarm", width: "17%" },
+  ];
+
+  function loadHiddenColumns() {
+    try {
+      const saved = JSON.parse(localStorage.getItem("sentinel-hidden-columns"));
+      return Array.isArray(saved) ? saved : [];
+    } catch {
+      return [];
+    }
+  }
+
+  // Tüm kaynakların önerilerini IP başına birleştirir; zaten banlı IP'ler çıkarılır.
+  function mergeBanRecommendations(sources, bannedAddresses) {
+    const byIp = new Map();
+    Object.values(sources).flatMap(result => result.ban_recommendations || []).forEach(item => {
+      if (bannedAddresses.has(item.ip)) return;
+      const current = byIp.get(item.ip) || { ip: item.ip, confirmed: false, score: 0, reasons: [] };
+      byIp.set(item.ip, {
+        ip: item.ip,
+        confirmed: current.confirmed || item.confirmed,
+        score: Math.max(current.score, item.score),
+        reasons: [...current.reasons, ...item.reasons],
+      });
+    });
+    return [...byIp.values()].sort((left, right) =>
+      Number(right.confirmed) - Number(left.confirmed) || right.score - left.score);
+  }
+
+  function formatMetrics(metrics) {
+    if (metrics.precision == null) {
+      return metrics.evaluation === "insufficient_data"
+        ? `Ölçülemedi: her sınıfta en az 2 farklı mesaj gerekir (${metrics.samples} örnek)`
+        : "Precision / Recall ölçülmedi";
+    }
+    return `P: ${metrics.precision} · R: ${metrics.recall} · FP: ${metrics.false_positive_rate}`
+      + (metrics.samples ? ` · ${metrics.samples} örnek` : "");
+  }
+
+  function feedbackOpinion(opinion) {
+    if (!opinion) return null;
+    const confidence = opinion.is_unexpected ? opinion.probability : 1 - opinion.probability;
+    return h("span", { className: "feedback-opinion" },
+      `Geri bildirim modeli: ${opinion.is_unexpected ? "beklenmeyen" : "beklenen"} (%${Math.round(confidence * 100)})`);
+  }
+
   function Panel(title, subtitle, content, actions) {
     return h("article", { className: "panel" },
       h("header", { className: "panel-header" },
@@ -457,18 +512,61 @@
         ]))));
   }
 
-  function DetailsDrawer({ report, onClose, onBanned, bannedAddresses, closing }) {
+  function DetailsDrawer({ report, onClose, onBanned, onChanged, bannedAddresses, recommendation, closing }) {
     const [opened, setOpened] = useState(false);
+    const [givenFeedback, setGivenFeedback] = useState({});
+    const [incidentState, setIncidentState] = useState("idle");
     const [expandedActivity, setExpandedActivity] = useState(null);
 
     useEffect(() => {
       setOpened(false);
       setExpandedActivity(null);
+      setGivenFeedback({});
+      setIncidentState("idle");
       const timer = window.setTimeout(() => setOpened(true), 60);
       return () => window.clearTimeout(timer);
     }, [report]);
 
     if (!report) return null;
+
+    async function sendFeedback(item, index, label) {
+      try {
+        const query = new URLSearchParams({
+          label,
+          log_type: item.service,
+          event: item.type,
+          message: String(item.message || "").slice(0, 5000),
+          address: String(report.address).slice(0, 100),
+          source: item.source,
+        });
+        await request(`/api/feedback?${query}`, { method: "POST" });
+        setGivenFeedback(previous => ({ ...previous, [index]: label }));
+        onChanged?.("Geri bildirim kaydedildi; sonraki analizde kullanılacak");
+      } catch (error) {
+        onChanged?.(`Geri bildirim kaydedilemedi: ${error.message}`);
+      }
+    }
+
+    async function createIncident() {
+      setIncidentState("saving");
+      try {
+        const mitre = new Map(report.entries.flatMap(item => item.mitre || []).map(tag => [tag.id, tag]));
+        const query = new URLSearchParams({
+          title: `${report.summary} - ${report.address}`.slice(0, 200),
+          description: report.entries.map(item => `${item.source}: ${item.message || item.type}`).join("\n").slice(0, 5000),
+          severity: report.severity,
+          risk_score: String(report.risk),
+          address: String(report.address).slice(0, 100),
+          mitre: JSON.stringify([...mitre.values()]),
+        });
+        await request(`/api/incidents?${query}`, { method: "POST" });
+        setIncidentState("created");
+        onChanged?.("Incident oluşturuldu");
+      } catch (error) {
+        setIncidentState("idle");
+        onChanged?.(`Incident oluşturulamadı: ${error.message}`);
+      }
+    }
 
     const modalState = closing ? "closing" : opened ? "open" : "entering";
     return h("div", { className: `drawer-backdrop ${modalState}`, onClick: event => {
@@ -516,11 +614,32 @@
                     h("td", null, activity.message))))))),
             h("div", { className: "mitre-list" },
               (item.mitre || []).map(tag => h("span", { className: "mitre-tag", key: tag.id }, `${tag.id} · ${tag.name}`))),
-            item.message && h("div", { className: "message" }, item.message))),
+            item.message && h("div", { className: "message" }, item.message),
+            h("div", { className: "feedback-actions" },
+              h("span", null, "Bu davranış:"),
+              [["expected", "Beklenen"], ["unexpected", "Beklenmeyen"]].map(([label, text]) => h("button", {
+                key: label,
+                type: "button",
+                className: `button ${givenFeedback[index] === label ? "selected" : ""}`,
+                "aria-pressed": givenFeedback[index] === label,
+                disabled: givenFeedback[index] === label,
+                onClick: () => sendFeedback(item, index, label),
+              }, text)),
+              feedbackOpinion(item.feedback)))),
         ),
         h("div", { className: "recommendation" },
-          h("strong", null, "IP işlemleri"),
+          h("strong", null, "İşlemler"),
           h("p", null, report.address),
+          recommendation && h("div", null,
+            h("strong", null, "Ban önerilme nedenleri"),
+            h("ul", { className: "reason-list" },
+              recommendation.reasons.map((reason, index) => h("li", { key: index }, reason)))),
+          h("button", {
+            className: "button incident-action",
+            type: "button",
+            disabled: incidentState !== "idle",
+            onClick: createIncident,
+          }, incidentState === "created" ? "Incident oluşturuldu" : "Incident Oluştur"),
           h("button", { className: "button button-danger", disabled: bannedAddresses?.has(report.address), onClick: async () => {
             try {
               const item = await request(`/api/bans/${encodeURIComponent(report.address)}?reason=${encodeURIComponent("SOC güvenlik raporu")}`, { method: "POST" });
@@ -557,6 +676,9 @@
     const [source, setSource] = useState("");
     const [severity, setSeverity] = useState("");
     const [address, setAddress] = useState("");
+    const [dateFrom, setDateFrom] = useState("");
+    const [dateTo, setDateTo] = useState("");
+    const [hiddenColumns, setHiddenColumns] = useState(loadHiddenColumns);
     const [toast, setToast] = useState("");
     const [selectedReport, setSelectedReport] = useState(null);
     const [analysisProgress, setAnalysisProgress] = useState(0);
@@ -577,6 +699,10 @@
       document.documentElement.dataset.theme = theme;
       localStorage.setItem("sentinel-theme", theme);
     }, [theme]);
+
+    useEffect(() => {
+      localStorage.setItem("sentinel-hidden-columns", JSON.stringify(hiddenColumns));
+    }, [hiddenColumns]);
 
     async function loadStatus() {
       try {
@@ -722,6 +848,12 @@
       });
     }, [status.sources, liveFindings]);
 
+    const banRecommendations = useMemo(
+      () => mergeBanRecommendations(status.sources, bannedAddresses),
+      [status.sources, bannedAddresses],
+    );
+    const recommendationByIp = new Map(banRecommendations.map(item => [item.ip, item]));
+
     // Canlı akış, statik analizde olmayan kaynaklar da (auth.log, journald) getirebilir.
     const reportSources = [...new Set([
       ...status.source_titles,
@@ -733,17 +865,45 @@
       return (!search || haystack.includes(String(search).toLowerCase()))
         && (!source || report.entries.some(item => item.source === source))
         && (!severity || report.severity === severity)
-        && (!address || String(report.address).toLowerCase().includes(String(address).toLowerCase()));
+        && (!address || String(report.address).toLowerCase().includes(String(address).toLowerCase()))
+        // Zamanlar "YYYY-AA-GG SS:DD:ss" biçimindedir; ilk 10 karakter gündür.
+        && ((!dateFrom && !dateTo) || report.entries.some(item => {
+          const day = item.timestamp.slice(0, 10);
+          return (!dateFrom || day >= dateFrom) && (!dateTo || day <= dateTo);
+        }));
     }).sort((left, right) => {
-      const leftValue = left[sortKey] ?? "";
-      const rightValue = right[sortKey] ?? "";
+      const sortValue = report => sortKey === "severity" ? SEVERITY_RANK[report.severity] ?? -1 : report[sortKey] ?? "";
+      const leftValue = sortValue(left);
+      const rightValue = sortValue(right);
       const comparison = typeof leftValue === "number"
         ? leftValue - rightValue
         : String(leftValue).localeCompare(String(rightValue));
       return sortDirection === "asc" ? comparison : -comparison;
     });
-    useEffect(() => setPageNumber(1), [search, source, severity, address, sortKey, sortDirection]);
+    useEffect(() => setPageNumber(1), [search, source, severity, address, dateFrom, dateTo, sortKey, sortDirection]);
     const pageCount = Math.max(1, Math.ceil(filteredReports.length / 10));
+    const visibleColumns = REPORT_COLUMNS.filter(column => column.required || !hiddenColumns.includes(column.key));
+
+    function sortBy(key) {
+      if (sortKey === key) {
+        setSortDirection(sortDirection === "asc" ? "desc" : "asc");
+        return;
+      }
+      setSortKey(key);
+      // Zaman ve riskte önce en yeni/en yüksek, metinlerde alfabetik sıra beklenir.
+      setSortDirection(["severity", "risk", "timestamp"].includes(key) ? "desc" : "asc");
+    }
+
+    async function banRecommended(item) {
+      try {
+        const query = new URLSearchParams({ reason: `Öneri: ${item.reasons.join(" • ")}`.slice(0, 200) });
+        await request(`/api/bans/${encodeURIComponent(item.ip)}?${query}`, { method: "POST" });
+        setToast(`${item.ip} ban listesine eklendi`);
+        await Promise.all([loadBans(), loadOperations()]);
+      } catch (error) {
+        setToast(`Ban eklenemedi: ${error.message}`);
+      }
+    }
     const visibleReports = filteredReports.slice((pageNumber - 1) * 10, pageNumber * 10);
 
     async function analyze() {
@@ -845,38 +1005,71 @@
         h("input", { placeholder: "Adres", value: address, onChange: event => {
           setPageNumber(1);
           setAddress(event.target.value);
-        } }));
+        } }),
+        h("label", null, "Başlangıç", h("input", {
+          type: "date", value: dateFrom, max: dateTo || undefined,
+          onChange: event => setDateFrom(event.target.value),
+        })),
+        h("label", null, "Bitiş", h("input", {
+          type: "date", value: dateTo, min: dateFrom || undefined,
+          onChange: event => setDateTo(event.target.value),
+        })));
+
+      const columnPicker = h("div", { className: "column-picker", role: "group", "aria-label": "Tablo kolonları" },
+        h("span", null, "Kolonlar:"),
+        REPORT_COLUMNS.filter(column => !column.required).map(column => h("label", { key: column.key },
+          h("input", {
+            type: "checkbox",
+            checked: !hiddenColumns.includes(column.key),
+            onChange: () => setHiddenColumns(previous => previous.includes(column.key)
+              ? previous.filter(key => key !== column.key)
+              : [...previous, column.key]),
+          }),
+          ` ${column.label}`)));
+
+      const reportCell = (report, key) => {
+        if (key === "address") {
+          return h("td", { key, className: "ip" }, report.address,
+            report.live && h("span", { className: "badge live-badge" }, "CANLI"),
+            recommendationByIp.has(report.address) && h("span", { className: "recommend-tag report-tag" }, "BAN ÖNERİLİYOR"));
+        }
+        if (key === "summary") return h("td", { key, className: "event-name", title: report.summary }, report.summary);
+        if (key === "severity") {
+          return h("td", { key }, h("span", { className: `severity-badge severity-${report.severity}` }, report.severity));
+        }
+        if (key === "risk") return h("td", { key }, h("strong", null, report.risk));
+        return h("td", { key }, report[key]);
+      };
 
       const table = h("div", { className: "table-scroll" },
         h("table", { className: "report-table" },
           h("thead", null, h("tr", null,
-            h("th", null, "IP / Adres"),
-            h("th", null, "Tespit özeti"),
-            h("th", null, "Kaynak"),
-            h("th", null, "Önem"),
-            h("th", null, "Risk"),
-            h("th", null, "Son alarm"),
-            h("th", null, ""))),
-          h("tbody", null, visibleReports.map((report, index) =>
+            visibleColumns.map(column => h("th", {
+              key: column.key,
+              style: { width: column.width },
+              "aria-sort": sortKey !== column.key ? "none" : sortDirection === "asc" ? "ascending" : "descending",
+            }, h("button", { type: "button", className: "sort-button", onClick: () => sortBy(column.key) },
+              column.label,
+              h("span", { "aria-hidden": "true" }, sortKey !== column.key ? " ↕" : sortDirection === "asc" ? " ↑" : " ↓")))),
+            h("th", { style: { width: "100px" } }, ""))),
+          h("tbody", null, visibleReports.length ? visibleReports.map(report =>
             h("tr", {
-              key: `${report.address}-${index}`,
+              key: report.address,
               tabIndex: 0,
               onClick: () => openReport(report),
               onKeyDown: event => {
-                if (event.key === "Enter" || event.key === " ") setSelectedReport(report);
+                if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+                  event.preventDefault();
+                  openReport(report);
+                }
               },
             },
-              h("td", { className: "ip" }, report.address,
-                report.live && h("span", { className: "badge live-badge" }, "CANLI")),
-              h("td", { className: "event-name" }, report.summary),
-              h("td", null, report.source),
-              h("td", null, h("span", { className: `severity-badge severity-${report.severity}` }, report.severity)),
-              h("td", null, h("strong", null, report.risk)),
-              h("td", null, report.timestamp),
+              visibleColumns.map(column => reportCell(report, column.key)),
               h("td", null, h("button", { className: "button table-detail-button", onClick: event => {
                 event.stopPropagation();
                 openReport(report);
-              } }, "Detay")))))));
+              } }, "Detay")))) : h("tr", { className: "empty-row" },
+            h("td", { colSpan: visibleColumns.length + 1, className: "empty" }, "Filtrelerle eşleşen bulgu yok")))));
 
       content = h("div", null,
         h("header", { className: "page-header" },
@@ -901,6 +1094,7 @@
         Panel("Şüpheli Davranışlar", "Statik analiz ve canlı log bulguları · yeni bulgular anında eklenir",
           h("div", null,
             filterControls,
+            columnPicker,
             table,
             h("div", { className: "pagination" },
               h("button", { className: "button", disabled: pageNumber === 1, onClick: () => setPageNumber(pageNumber - 1) }, "Önceki"),
@@ -927,21 +1121,21 @@
       content = Panel("Audit Log", "Ban, incident, feedback ve model işlemleri", h("div", { className: "audit-list" }, auditRows));
     } else if (page === "models") {
       const modelRows = (models.length ? models : [{
-        id: "active-model-v6",
-        version: "isolationforest-v6",
-        metrics: { precision: 0, recall: 0, false_positive_rate: 0 },
+        id: "active-model-v7",
+        version: "isolationforest-v7",
+        metrics: {},
         created_at: "Aktif",
       }]).map(item =>
         h("div", { className: "audit-row", key: item.id },
           h("strong", null, item.version),
-          h("span", null, `P: ${item.metrics.precision} · R: ${item.metrics.recall} · FP: ${item.metrics.false_positive_rate}`),
+          h("span", null, formatMetrics(item.metrics)),
           h("small", null, item.created_at),
           item.status === "active" && h("span", { className: "badge" }, "AKTİF")));
       const anomalySummary = h("section", { className: "metrics ml-metrics" },
         h("article", { className: "metric" }, h("span", null, "ML Anomali"), h("strong", null, mlAnomalies.length)),
         h("article", { className: "metric" }, h("span", null, "Yüksek Risk"), h("strong", null, mlAnomalies.filter(item => item.risk_level === "high").length)),
-        h("article", { className: "metric" }, h("span", null, "Ban Önerisi"), h("strong", null, mlAnomalies.filter(item => item.ban_recommended).length)),
-        h("article", { className: "metric" }, h("span", null, "Model Versiyonu"), h("strong", null, "6")));
+        h("article", { className: "metric" }, h("span", null, "Ban Önerisi"), h("strong", null, banRecommendations.length)),
+        h("article", { className: "metric" }, h("span", null, "Model Versiyonu"), h("strong", null, "7")));
       const anomalyRows = mlAnomalies.slice(0, 50).map((item, index) =>
         h("div", { className: "ml-anomaly-row", key: `${item.timestamp}-${index}` },
           h("div", null,
@@ -949,7 +1143,8 @@
             h("span", { className: `severity-badge severity-${item.risk_level}` }, item.risk_level)),
           h("small", null, `${item.source} · ${item.timestamp} · skor ${item.score}`),
           h("p", null, item.message),
-          h("small", null, item.reason)));
+          h("small", null, item.reason),
+          feedbackOpinion(item.feedback)));
       content = h("div", null,
         anomalySummary,
         Panel("Model Kayıtları", "Versiyon ve Precision / Recall / false-positive kayıtları",
@@ -959,13 +1154,23 @@
           h("button", { className: "button", onClick: async () => {
             try {
               const result = await request("/api/model/feedback-retrain", { method: "POST" });
-              setToast(`Human-feedback eğitimi tamamlandı: ${Object.keys(result.metrics).length} kaynak`);
+              setToast(`Geri bildirim modeli ölçüldü: ${Object.keys(result.metrics).length} servis; sonraki analizde kullanılacak`);
               await loadOperations();
             } catch (error) {
               setToast(error.message);
             }
           } }, "Human Feedback ile Yeniden Eğit")));
     } else if (page === "bans") {
+      const recommendationRows = banRecommendations.map(item =>
+        h("div", { className: "ban-row", key: item.ip },
+          h("div", null,
+            h("span", null,
+              h("strong", { className: "ip" }, item.ip),
+              h("span", { className: `severity-badge severity-${item.confirmed ? "critical" : "medium"} recommendation-kind` },
+                item.confirmed ? "Kural" : "ML")),
+            h("button", { className: "button button-danger", onClick: () => banRecommended(item) }, "Banla")),
+          h("ul", { className: "reason-list" },
+            item.reasons.map((reason, index) => h("li", { key: index }, reason)))));
       const banRows = banItems.map(item =>
         h("tr", { key: item.ip },
           h("td", { className: "ip" }, item.ip),
@@ -990,6 +1195,12 @@
             h("h1", null, "IP Ban Yönetimi"),
             h("p", { className: "page-description" }, "Banlı IP kayıtları ve kaldırma işlemleri")),
           h("button", { className: "button", onClick: loadBans }, "Yenile")),
+        h("div", { className: "ban-recommendations" },
+          Panel("Ban Önerileri", "Son statik analizden · önce kesin kural bulguları, sonra ML skoru yüksek olanlar",
+            h("div", { className: "ban-list" }, recommendationRows.length
+              ? recommendationRows
+              : h("div", { className: "empty" }, "Bekleyen öneri yok; öneriler analiz tamamlanınca oluşur")),
+            h("span", { className: "badge" }, `${banRecommendations.length} ÖNERİ`))),
         Panel("Banlı IP'ler", `${banItems.length} aktif kayıt`,
           h("div", { className: "table-scroll" },
             h("table", { className: "report-table ban-table" },
@@ -1014,7 +1225,12 @@
           setToast("IP ban listesine eklendi");
           await loadBans();
         },
+        onChanged: async message => {
+          setToast(message);
+          await loadOperations();
+        },
         bannedAddresses,
+        recommendation: selectedReport && recommendationByIp.get(selectedReport.address),
         closing: modalClosing,
       }),
       toast ? h("div", { className: "toast show", onClick: () => setToast("") }, toast) : null);

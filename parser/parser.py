@@ -79,22 +79,27 @@ def _build_log(service, timestamp, level, event, message, *, source=None,
 
 
 def _parse_syslog_timestamp(value, year=None, now=None):
-    """Yılsız syslog tarihini çevirir; yıl verilmezse gelecekte kalmayan en yakın yılı seçer."""
+    """Yılsız syslog tarihini çevirir."""
+    return _parse_yearless_timestamp(value, "%b %d %H:%M:%S", year, now)
+
+
+def _parse_yearless_timestamp(value, value_format, year=None, now=None):
+    """Yılsız tarihi çevirir; yıl verilmezse gelecekte kalmayan en yakın yılı seçer."""
     # Yıl config.LOG_YEARS içinde tanımlıysa tahmine gerek yoktur.
     if year is not None:
-        return datetime.strptime(f"{year} {value}", "%Y %b %d %H:%M:%S")
+        return datetime.strptime(f"{year} {value}", f"%Y {value_format}")
 
     # Sunucu saatleri arasındaki küçük farklar için bir günlük pay bırakılır.
     latest_allowed = (now or datetime.now()) + timedelta(days=1)
     # Bu yıldan başlayıp geriye doğru, tarihi geçerli kılan ilk yılı arar.
     for candidate_year in range(latest_allowed.year, latest_allowed.year - MAX_YEAR_LOOKBACK - 1, -1):
         try:
-            timestamp = datetime.strptime(f"{candidate_year} {value}", "%Y %b %d %H:%M:%S")
+            timestamp = datetime.strptime(f"{candidate_year} {value}", f"%Y {value_format}")
         except ValueError:
             continue  # 29 Şubat bu yılda yok ya da tarih tamamen geçersiz.
         if timestamp <= latest_allowed:
             return timestamp
-    raise ValueError(f"Geçersiz syslog tarihi: {value}")
+    raise ValueError(f"Geçersiz tarih: {value}")
 
 
 def _unwrap_repeated(message):
@@ -469,10 +474,7 @@ def parse_android(line, year=None):
     match = ANDROID_PATTERN.match(line)
     if not match:
         return None
-    timestamp = datetime.strptime(
-        f"{year or datetime.now().year}-{match.group('timestamp')}",
-        "%Y-%m-%d %H:%M:%S.%f",
-    )
+    timestamp = _parse_yearless_timestamp(match.group("timestamp"), "%m-%d %H:%M:%S.%f", year)
     level_code = match.group("level")
     level = ANDROID_LEVELS[level_code]
     message = match.group("message").strip()
@@ -555,8 +557,21 @@ PARSERS = {
 }
 
 
-def parse_line(log_type, line):
-    """Satırı ayrıştırır; biçimi tanınmayan veya tarihi geçersiz satırda None döndürür."""
+def timestamp_is_utc(log_type, line):
+    """parse_line'ın bu satır için UTC mi, yoksa sunucunun yerel saatini mi döndürdüğünü söyler."""
+    stripped = line.strip()
+    # Saat dilimi yazan biçimler ayrıştırılırken UTC'ye çevrilir; JSON'da dilim yoksa UTC sayılır.
+    return (
+        log_type == "journal" or stripped.startswith("{")
+        or (log_type == "apache" and APACHE_ACCESS_PATTERN.match(stripped) is not None)
+    )
+
+
+def parse_line(log_type, line, *, live=False):
+    """Satırı ayrıştırır; biçimi tanınmayan veya tarihi geçersiz satırda None döndürür.
+
+    LOG_YEARS örnek dosyaların yılıdır; live=True iken kullanılmaz.
+    """
     stripped = line.strip()
     if stripped.startswith("{"):
         try:
@@ -567,7 +582,7 @@ def parse_line(log_type, line):
     if parse is None:
         return None
     try:
-        return parse(stripped, year=LOG_YEARS.get(log_type))
+        return parse(stripped, year=None if live else LOG_YEARS.get(log_type))
     # strptime geçersiz tarihte ValueError verir. Tek bozuk satır tüm analizi
     # durdurmasın diye satır "eşleşmedi" sayılır.
     except ValueError:

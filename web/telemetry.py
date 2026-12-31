@@ -12,7 +12,7 @@ from config import SIMULATED_LOG_FILES
 from detector import FAILED_EVENTS, Detector, is_suspicious, mitre_for_event
 from ip_utils import is_bannable_ip, normalize_ip
 from parser import parse_line
-from parser.parser import PARSERS
+from parser.parser import PARSERS, timestamp_is_utc
 
 from .analysis import SEVERITY_BY_LEVEL, is_reportable, score_finding
 
@@ -72,6 +72,33 @@ def _parse_timestamp(value: Any) -> datetime:
     return timestamp.astimezone(timezone.utc)
 
 
+def _utc_offset(value: Any):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not -1440 < value < 1440:
+        raise TelemetryError(422, "utc_offset_minutes -1439 ile 1439 arasında tam sayı olmalıdır")
+    return timezone(timedelta(minutes=value))
+
+
+def _line_time(record) -> datetime:
+    """Olayın log satırında yazan zamanını UTC olarak döndürür.
+
+    Ajanın satırı okuduğu an kullanılsaydı, sonradan okunan eski bir dosyadaki saatlere
+    yayılmış denemeler aynı anda olmuş gibi görünür ve sahte brute-force uyarısı üretirdi.
+    """
+    written = record["parsed"]["timestamp"]
+    read_at = record["timestamp_dt"]
+    # Saati bozuk bir cihazın 0001 veya 9999 gibi yılları pencere hesabını taşırır.
+    if not 1971 <= written.year <= read_at.year + 1:
+        return read_at
+    if timestamp_is_utc(record["log_type"], record["line"]):
+        return written.replace(tzinfo=timezone.utc)
+    if record["utc_offset"] is not None:
+        written = written.replace(tzinfo=record["utc_offset"])
+    # Ajan saat dilimini bildirmediyse bu sunucuyla aynı dilimde olduğu varsayılır.
+    return written.astimezone(timezone.utc)
+
+
 def _event_search_text(item):
     fields = (
         "event_type", "agent_id", "hostname", "protocol", "local_ip",
@@ -119,10 +146,14 @@ def _normalize_record(record: Any) -> dict:
         line = _text(record.get("line"), "line", 16384)
         if log_type not in PARSERS:
             raise TelemetryError(422, f"Desteklenmeyen log_type: {log_type}")
-        parsed = parse_line(log_type, line)
+        parsed = parse_line(log_type, line, live=True)
         if parsed is None:
             raise TelemetryError(400, "Log satırı desteklenen biçimde ayrıştırılamadı")
-        normalized.update({"log_type": log_type, "line": line, "parsed": parsed})
+        normalized.update({
+            "log_type": log_type, "line": line, "parsed": parsed,
+            "utc_offset": _utc_offset(record.get("utc_offset_minutes")),
+        })
+        normalized["event_time"] = _line_time(normalized)
         return normalized
 
     protocol = _text(record.get("protocol"), "protocol", 8).upper()
@@ -243,7 +274,8 @@ class TelemetryStore:
         if record["event_type"] == "heartbeat":
             return 0
 
-        event_time = record["timestamp_dt"]
+        # Ağ olaylarında zaman, ajanın bağlantıyı gördüğü andır; log satırlarında satırda yazandır.
+        event_time = record.get("event_time", record["timestamp_dt"])
         if record["event_type"] == "network":
             entry = {
                 **{key: record[key] for key in (
@@ -334,6 +366,7 @@ class TelemetryStore:
                 "alert": bool(new_alerts),
             }
 
+        entry["received_at"] = now.isoformat(timespec="seconds")
         self._events.append(entry)
         event_weight = record["parsed"].get("repeat", 1) if record["event_type"] == "log_line" else 1
         self._total_events += event_weight
@@ -387,8 +420,9 @@ class TelemetryStore:
                 "live": True,
                 "agent_id": record["agent_id"],
             }
+        # Eski bir dosya sonradan okunabilir; "son alarm" zamanı geriye gitmez.
         finding.update({
-            "timestamp": event_time.isoformat(timespec="seconds"),
+            "timestamp": max(finding.get("timestamp", ""), event_time.isoformat(timespec="seconds")),
             "message": str(message)[:1000],
             **extra,
         })

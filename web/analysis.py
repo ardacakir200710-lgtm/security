@@ -18,6 +18,8 @@ MAX_ANOMALIES = 50
 # Brute-force alarmı yoksa bir adresin raporlanması için gereken toplam başarısız giriş.
 MIN_FAILED_LOGINS = 3
 MAX_BAN_RECOMMENDATIONS = 200
+# Geri bildirim modeli bir satırın ban önerisini ancak bu kadar emin olunca kaldırır.
+FEEDBACK_CONFIDENCE = 0.7
 SEVERITY_BY_LEVEL = {"CRITICAL": "critical", "FATAL": "critical", "ERROR": "high", "WARNING": "medium"}
 SOURCE_RELIABILITY = {"OpenSSH": 0.90, "Apache": 0.85, "Linux": 0.90, "HDFS": 0.80, "Windows": 0.95, "Android": 0.75, "BGL": 0.85}
 SEVERITY_SCORE = {"critical": 40, "high": 30, "medium": 20, "low": 10}
@@ -161,6 +163,29 @@ def _build_anomalies(numbered_logs, predictions):
     return sorted(anomalies, key=lambda item: item["score"], reverse=True)
 
 
+def _add_feedback_opinions(model, items, service_of):
+    """Kayıtlara, kullanıcı geri bildirimiyle eğitilmiş modelin görüşünü "feedback" alanıyla ekler."""
+    by_service = {}
+    for item in items:
+        by_service.setdefault(service_of(item), []).append(item)
+    for service, group in by_service.items():
+        opinions = model.predict_supervised(service, [item["message"] for item in group])
+        for item, opinion in zip(group, opinions):
+            if opinion:
+                item["feedback"] = opinion
+
+
+def _apply_feedback_to_anomalies(anomalies):
+    """"Beklenen" denen satırlara benzeyen nadir satırlar tek başına ban nedeni olmaz."""
+    for item in anomalies:
+        opinion = item.get("feedback")
+        if opinion and opinion["probability"] <= 1 - FEEDBACK_CONFIDENCE:
+            item["ban_recommended"] = False
+            item["reason"] += ", geri bildirime göre beklenen"
+        elif opinion and opinion["probability"] >= FEEDBACK_CONFIDENCE:
+            item["reason"] += ", geri bildirime göre beklenmeyen"
+
+
 def _build_ban_recommendations(anomalies, suspicious_addresses, detector):
     """Ban önerilerini üç kaynaktan toplar; aynı IP'nin nedenleri tek öneride birleşir."""
     by_ip = {}
@@ -193,11 +218,13 @@ def _build_ban_recommendations(anomalies, suspicious_addresses, detector):
 
 
 class AnalysisRunner:
-    def __init__(self, log_files, broker, model_path=None):
+    def __init__(self, log_files, broker, model_path=None, feedback=list):
         # broker olayları tarayıcılara iletir; model ilk analizde yüklenir ve sonra tekrar kullanılır.
+        # feedback, güncel geri bildirim kayıtlarını döndüren bir fonksiyondur.
         self._log_files = log_files
         self._broker = broker
         self._model_path = model_path
+        self._feedback = feedback
         self._model = None
         # Kilit, aynı anda yalnızca bir analiz çalışmasını sağlar.
         self._lock = Lock()
@@ -225,7 +252,7 @@ class AnalysisRunner:
         try:
             self._results, self._errors, self._fatal_error = {}, {}, None
             self._broker.publish("analysis_start")
-            model = self._get_model(retrain)
+            model = self._get_model(retrain).train_supervised(self._feedback())
             for title, (log_type, path) in self._log_files.items():
                 self._run_source(title, log_type, path, model)
         # Hata burada yakalanmazsa arka plan görevinde kaybolur ve panel sonsuza dek beklerdi.
@@ -244,16 +271,21 @@ class AnalysisRunner:
         # Ağır ML kütüphaneleri yalnızca analiz yapan süreçte yüklenir (bkz. web/worker.py).
         from ml import LogAnomalyModel, ModelLoadError
 
-        # Model bellekte yoksa ya da yeniden eğitim istendiyse yüklenir veya eğitilir.
+        # Kayıtlı model yalnızca aynı loglarla eğitildiyse kullanılır; değilse yeniden eğitilir.
         if self._model is None or retrain:
             model = LogAnomalyModel(self._model_path)
             try:
                 if retrain:
                     raise ModelLoadError("Yeniden eğitim istendi")
-                model.load()
+                model.load(self._log_files)
             except ModelLoadError as exc:
                 logger.info("Model eğitiliyor: %s", exc)
-                model.train(self._log_files)
+                model.train(self._log_files, save=False)
+                if self._model_path:
+                    try:
+                        model.save()
+                    except OSError:  # Disk dolu ya da dosya kilitli: analiz bellekteki modelle sürer.
+                        logger.warning("Model kaydedilemedi", exc_info=True)
             self._model = model
         return self._model
 
@@ -287,9 +319,14 @@ class AnalysisRunner:
         # yapmaktan çok daha hızlıdır.
         logs = [log for _, log in numbered_logs]
         anomalies = _build_anomalies(numbered_logs, model.predict_batch(log_type, logs))
+        services = {line_number: log["service"] for line_number, log in numbered_logs}
+        _add_feedback_opinions(model, anomalies, lambda item: services[item["line"]])
+        _apply_feedback_to_anomalies(anomalies)
         recommendations = _build_ban_recommendations(
             anomalies, model.predict_addresses(log_type, logs), detector)
         security_report = build_security_report(title, logs, detector)
+        # Kural bulguları gizlenmez ve puanları değişmez; model görüşü yalnızca yanında gösterilir.
+        _add_feedback_opinions(model, security_report, lambda item: item["service"])
         return {
             "title": title,
             "parsed": len(logs),

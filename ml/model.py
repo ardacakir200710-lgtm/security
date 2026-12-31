@@ -6,7 +6,10 @@
   sık geçtiği için satır modeli onları normal sayar; bu yüzden ikinci model gerekir.
 """
 
+import hashlib
+import json
 import math
+import os
 import re
 from pathlib import Path
 
@@ -15,9 +18,10 @@ from scipy.sparse import hstack
 from sklearn.ensemble import IsolationForest, RandomForestClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import confusion_matrix, precision_score, recall_score
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from config import MODEL_DIR
 from detector import TIME_WINDOW, is_suspicious
 from ip_utils import is_public_ip
 from parser import parse_line
@@ -40,16 +44,117 @@ LONG_MESSAGE_LENGTH = 500
 # Daha az adresle "olağan davranış" öğrenilemez; o kaynakta adres modeli kurulmaz.
 MIN_ADDRESSES = 10
 
+# Geri bildirim ölçümü için her sınıfta gereken en az farklı mesaj ve en fazla kat sayısı.
+MIN_FEEDBACK_PER_CLASS = 2
+MAX_FEEDBACK_FOLDS = 5
+# Mesajdaki terimlerin en az yarısı eğitimde görülmediyse model o mesaj için görüş bildirmez.
+MIN_KNOWN_TERMS = 0.5
+# Drift, her yarıda en az bu kadar kayıt varsa ölçülür; daha azı rastgele oynar.
+MIN_DRIFT_ROWS = 50
+# Tahminde aynı anda yoğun matrise çevrilen satır sayısı; büyük loglarda belleği sınırlar.
+SCORE_CHUNK_ROWS = 1024
+
 
 class ModelLoadError(Exception):
-    """Kayıtlı model yok, bozuk veya bu sürümle uyumsuz."""
+    """Kayıtlı model yok, bozuk, bu sürümle uyumsuz veya güncel loglarla eğitilmemiş."""
+
+
+def _average_path_length(counts):
+    """IsolationForest makalesindeki c(n): n kayıtlı bir yaprağın beklenen ek derinliği."""
+    counts = numpy.asarray(counts, dtype=float)
+    larger = numpy.maximum(counts, 3.0)
+    length = 2.0 * (numpy.log(larger - 1.0) + numpy.euler_gamma) - 2.0 * (larger - 1.0) / larger
+    return numpy.where(counts <= 1, 0.0, numpy.where(counts == 2, 1.0, length))
+
+
+class _Forest:
+    """Eğitilmiş IsolationForest'in yalnızca sayı dizilerinden oluşan hâli.
+
+    Diziler pickle olmadan saklanabilir; değiştirilmiş bir dosya kod çalıştıramaz.
+    Skorlar sklearn'ün score_samples sonucuyla aynıdır.
+    """
+
+    ARRAYS = ("roots", "left", "right", "feature", "split", "path_length")
+
+    def __init__(self, arrays, depth, normalizer):
+        for name in self.ARRAYS:
+            setattr(self, name, arrays[name])
+        self.depth = int(depth)
+        self.normalizer = float(normalizer)
+
+    @classmethod
+    def fit(cls, matrix):
+        # IsolationForest veriyi rastgele böler; az bölmeyle yalnız kalan satırlar anormaldir.
+        # Yani "nadir olanı" bulur, "tehlikeli olanı" değil. random_state sonucu tekrarlanabilir yapar.
+        forest = IsolationForest(
+            n_estimators=300,
+            max_samples="auto",
+            contamination="auto",
+            random_state=42,
+            n_jobs=-1,
+        ).fit(matrix)
+        trees = [estimator.tree_ for estimator in forest.estimators_]
+        # Ağaçlar tek dizide uç uca eklenir; roots her ağacın başladığı yerdir.
+        roots = numpy.cumsum([0] + [tree.node_count for tree in trees[:-1]])
+
+        def children(name):
+            # Yapraklar kendilerini gösterir; böylece her satır sabit sayıda adımda ilerler.
+            return numpy.concatenate([
+                numpy.where(getattr(tree, name) >= 0, getattr(tree, name), numpy.arange(tree.node_count)) + root
+                for tree, root in zip(trees, roots)
+            ])
+
+        left, right = children("children_left"), children("children_right")
+        node_depth = numpy.zeros(len(left))
+        level, depth = roots, 0
+        while len(level):
+            node_depth[level] = depth
+            inner = level[left[level] != level]
+            level = numpy.concatenate([left[inner], right[inner]])
+            depth += 1
+        samples = numpy.concatenate([tree.n_node_samples for tree in trees])
+        return cls({
+            "roots": roots,
+            "left": left,
+            "right": right,
+            "feature": numpy.maximum(numpy.concatenate([tree.feature for tree in trees]), 0),
+            "split": numpy.concatenate([tree.threshold for tree in trees]),
+            "path_length": node_depth + _average_path_length(samples),
+        }, depth - 1, len(trees) * _average_path_length(forest.max_samples_))
+
+    def score_samples(self, matrix):
+        """-1 ile 0 arası skor; düşük değer daha anormaldir."""
+        scores = []
+        for start in range(0, matrix.shape[0], SCORE_CHUNK_ROWS):
+            rows = matrix[start:start + SCORE_CHUNK_ROWS]
+            rows = numpy.asarray(rows.toarray() if hasattr(rows, "toarray") else rows, dtype=numpy.float32)
+            index = numpy.arange(len(rows))[:, None]
+            nodes = numpy.tile(self.roots, (len(rows), 1))
+            for _ in range(self.depth):
+                goes_left = rows[index, self.feature[nodes]] <= self.split[nodes]
+                nodes = numpy.where(goes_left, self.left[nodes], self.right[nodes])
+            scores.append(-numpy.exp2(-self.path_length[nodes].sum(axis=1) / self.normalizer))
+        return numpy.concatenate(scores)
+
+    def state(self):
+        return {
+            **{f"forest_{name}": getattr(self, name) for name in self.ARRAYS},
+            "forest_shape": numpy.array([self.depth, self.normalizer]),
+        }
+
+    @classmethod
+    def from_state(cls, state):
+        return cls({name: state[f"forest_{name}"] for name in cls.ARRAYS}, *state["forest_shape"])
 
 
 # Model metin ya da kategori anlamaz, yalnızca sayılarla çalışır. Aşağıdaki üç
 # fonksiyon bir log kaydını modele verilecek üç tür özelliğe hazırlar.
 def _message_text(log):
-    message = NUMBER_TOKEN_PATTERN.sub("num", str(log.get("message") or "").lower())
-    return " ".join(message.split())
+    return _normalize_message(log.get("message"))
+
+
+def _normalize_message(message):
+    return " ".join(NUMBER_TOKEN_PATTERN.sub("num", str(message or "").lower()).split())
 
 
 def _categorical_features(log):
@@ -93,20 +198,13 @@ class _SourceModel:
         # One-hot: "event", "level" gibi kategorileri 0/1 sütunlarına çevirir.
         self.encoder = OneHotEncoder(handle_unknown="ignore")
         # Sayısal özellikleri aynı ölçeğe getirir; yoksa uzunluk, oranları ezerdi.
-        self.scaler = StandardScaler()
-        # IsolationForest veriyi rastgele böler; az bölmeyle yalnız kalan satırlar anormaldir.
-        # Yani "nadir olanı" bulur, "tehlikeli olanı" değil. random_state sonucu tekrarlanabilir yapar.
-        self.forest = IsolationForest(
-            n_estimators=300,
-            max_samples="auto",
-            contamination="auto",
-            random_state=42,
-            n_jobs=-1,
-        )
+        scaler = StandardScaler().fit([_numeric_features(log) for log in logs])
+        self.mean, self.scale = scaler.mean_, scaler.scale_
 
         # Eğitim: önce özellikler çıkarılır, sonra ormanın kararlarından eşik hesaplanır.
         matrix = self._features(logs, fit=True)
-        decisions = self.forest.fit(matrix).decision_function(matrix)
+        self.forest = _Forest.fit(matrix)
+        decisions = self.forest.score_samples(matrix)
         first_quartile, third_quartile = numpy.quantile(decisions, [0.25, 0.75])
         self.spread = max(float(third_quartile - first_quartile), MIN_SPREAD)
         self.threshold = float(first_quartile) - OUTLIER_IQR_FACTOR * self.spread
@@ -118,17 +216,43 @@ class _SourceModel:
         return hstack([
             getattr(self.vectorizer, method)([_message_text(log) for log in logs]),
             getattr(self.encoder, method)([_categorical_features(log) for log in logs]),
-            getattr(self.scaler, method)([_numeric_features(log) for log in logs]),
+            (numpy.array([_numeric_features(log) for log in logs]) - self.mean) / self.scale,
         ]).tocsr()
 
     def scores(self, logs):
         """0-1 arası anomali skoru: yüksek değer daha anormaldir, 0,5 tam eşiktir."""
-        decisions = self.forest.decision_function(self._features(logs))
-        # decision_function anormal satırlarda daha düşüktür, bu yüzden fark ters alınır.
+        decisions = self.forest.score_samples(self._features(logs))
+        # score_samples anormal satırlarda daha düşüktür, bu yüzden fark ters alınır.
         distances = (self.threshold - decisions) / self.spread
         # Sigmoid fonksiyonu herhangi bir sayıyı 0-1 aralığına sıkıştırır. min/max sınırı,
         # çok büyük değerlerde math.exp'in taşmasını önler.
         return [1.0 / (1.0 + math.exp(-min(max(distance, -50.0), 50.0))) for distance in distances]
+
+    def state(self):
+        """Modeli yeniden kurmaya yeten sayı ve metin dizileri."""
+        return {
+            "vocabulary": self.vectorizer.get_feature_names_out().astype(str),
+            "idf": self.vectorizer.idf_,
+            **{f"categories_{index}": values.astype(str) for index, values in enumerate(self.encoder.categories_)},
+            "mean": self.mean,
+            "scale": self.scale,
+            "limits": numpy.array([self.threshold, self.spread]),
+            **self.forest.state(),
+        }
+
+    @classmethod
+    def from_state(cls, state):
+        model = cls.__new__(cls)
+        model.vectorizer = TfidfVectorizer(
+            ngram_range=(1, 2), sublinear_tf=True, vocabulary=state["vocabulary"].tolist())
+        model.vectorizer.idf_ = state["idf"]
+        categories = [state[f"categories_{index}"].tolist() for index in range(3)]
+        model.encoder = OneHotEncoder(categories=categories, handle_unknown="ignore")
+        model.encoder.fit([[values[0] for values in categories]])
+        model.mean, model.scale = state["mean"], state["scale"]
+        model.threshold, model.spread = (float(value) for value in state["limits"])
+        model.forest = _Forest.from_state(state)
+        return model
 
 
 # Kayıtları uzak adrese (IP ya da alan adı) göre gruplar; adresi olmayanlar atlanır.
@@ -178,15 +302,20 @@ class _AddressModel:
     """Tek bir log türündeki adreslerin davranışını karşılaştırır."""
 
     def __init__(self, groups):
-        self.scaler = StandardScaler()
-        self.forest = IsolationForest(
-            n_estimators=300,
-            max_samples="auto",
-            contamination="auto",
-            random_state=42,
-            n_jobs=-1,
-        )
-        self.forest.fit(self.scaler.fit_transform(self._matrix(groups)))
+        matrix = self._matrix(groups)
+        scaler = StandardScaler().fit(matrix)
+        self.mean, self.scale = scaler.mean_, scaler.scale_
+        self.forest = _Forest.fit((matrix - self.mean) / self.scale)
+
+    def state(self):
+        return {"mean": self.mean, "scale": self.scale, **self.forest.state()}
+
+    @classmethod
+    def from_state(cls, state):
+        model = cls.__new__(cls)
+        model.mean, model.scale = state["mean"], state["scale"]
+        model.forest = _Forest.from_state(state)
+        return model
 
     @staticmethod
     def _matrix(groups):
@@ -197,7 +326,7 @@ class _AddressModel:
     def suspicious_addresses(self, groups):
         """Olağandışı adresleri {adres: skor} olarak döndürür; skor 0,5-1 arasındadır."""
         matrix = self._matrix(groups)
-        scaled = self.scaler.transform(matrix)
+        scaled = (matrix - self.mean) / self.scale
         # score_samples -1 ile 0 arasındadır; işareti çevrilince yüksek skor daha anormaldir.
         scores = -self.forest.score_samples(scaled)
         # Tek satırlık sakin bir adres de "farklı" görünebilir. Adresin ayrıca
@@ -218,10 +347,12 @@ class _AddressModel:
 
 class LogAnomalyModel:
     # Özellikler veya kayıt biçimi değiştiğinde eğitim şemasını yeniden tanımlar.
-    MODEL_VERSION = 6
+    MODEL_VERSION = 7
 
     def __init__(self, model_path=None):
-        self.model_path = Path(model_path or MODEL_DIR / "log_anomaly.joblib")
+        # Yol verilmezse model yalnızca bellekte kalır.
+        self.model_path = Path(model_path) if model_path else None
+        self.fingerprint = None
         self.source_models = {}
         self.address_models = {}
         self.trained_rows = 0
@@ -230,6 +361,8 @@ class LogAnomalyModel:
 
     def train(self, log_files, save=True):
         """Her log türü için ayrı model eğitir: kaynakların biçimleri karşılaştırılamaz."""
+        # Parmak izi okumadan önce alınır: eğitim sürerken değişen dosya sonraki yüklemede fark edilir.
+        self.fingerprint = self._fingerprint(log_files)
         logs_by_type = {}
         for log_type, path in log_files.values():
             path = Path(path)
@@ -250,9 +383,63 @@ class LogAnomalyModel:
             if len(groups) >= MIN_ADDRESSES:
                 self.address_models[log_type] = _AddressModel(groups)
         self.trained_rows = sum(len(logs) for logs in logs_by_type.values())
-        # Modeller kalıcı pickle/joblib dosyasından yüklenmez. Dosya tabanlı model
-        # yükleme, değiştirilmiş bir dosyanın keyfi Python kodu çalıştırmasına yol açar.
-        # save parametresi geriye dönük API uyumluluğu için korunur; artık kullanılmaz.
+        if save and self.model_path:
+            self.save()
+        return self
+
+    @classmethod
+    def _fingerprint(cls, log_files):
+        """Eğitim verisinin özeti; loglar değişince kayıtlı model geçersiz sayılır."""
+        sources = []
+        for log_type, path in log_files.values():
+            if Path(path).is_file():
+                with Path(path).open("rb") as handle:
+                    sources.append(f"{log_type}:{hashlib.file_digest(handle, 'sha256').hexdigest()}")
+        return hashlib.sha256("\n".join([str(cls.MODEL_VERSION), *sorted(sources)]).encode()).hexdigest()
+
+    def save(self):
+        """Modeli pickle içermeyen bir .npz dosyasına yazar."""
+        arrays = {}
+        for kind, models in (("source", self.source_models), ("address", self.address_models)):
+            for log_type, model in models.items():
+                arrays.update({f"{kind}/{log_type}/{name}": value for name, value in model.state().items()})
+        meta = {"version": self.MODEL_VERSION, "fingerprint": self.fingerprint, "trained_rows": self.trained_rows}
+        self.model_path.parent.mkdir(parents=True, exist_ok=True)
+        # Önce geçici dosyaya yazılır; yarım kalan kayıt eski modeli bozmaz.
+        temporary = self.model_path.with_name(f"{self.model_path.name}.{os.getpid()}.tmp")
+        try:
+            with temporary.open("wb") as handle:
+                numpy.savez_compressed(handle, allow_pickle=False, meta=numpy.array(json.dumps(meta)), **arrays)
+            os.replace(temporary, self.model_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def load(self, log_files):
+        """Kayıtlı modeli yükler; model bu loglarla eğitilmediyse ModelLoadError verir."""
+        if not self.model_path or not self.model_path.is_file():
+            raise ModelLoadError("Kayıtlı model yok")
+        try:
+            # allow_pickle=False: dosya değiştirilmiş olsa bile kod çalıştıramaz.
+            with numpy.load(self.model_path, allow_pickle=False) as archive:
+                meta = json.loads(str(archive["meta"]))
+                if meta["version"] != self.MODEL_VERSION:
+                    raise ModelLoadError("Kayıtlı model eski bir sürüme ait")
+                if meta["fingerprint"] != self._fingerprint(log_files):
+                    raise ModelLoadError("Loglar model eğitildikten sonra değişmiş")
+                states = {"source": {}, "address": {}}
+                for key in archive.files:
+                    if key != "meta":
+                        kind, log_type, name = key.split("/")
+                        states[kind].setdefault(log_type, {})[name] = archive[key]
+            source_models = {key: _SourceModel.from_state(state) for key, state in states["source"].items()}
+            address_models = {key: _AddressModel.from_state(state) for key, state in states["address"].items()}
+            trained_rows = int(meta["trained_rows"])
+        except ModelLoadError:
+            raise
+        except Exception as exc:  # Bozuk dosya pek çok farklı hata üretebilir; hepsinde yeniden eğitilir.
+            raise ModelLoadError(f"Kayıtlı model okunamadı: {exc}") from exc
+        self.source_models, self.address_models = source_models, address_models
+        self.trained_rows, self.fingerprint = trained_rows, meta["fingerprint"]
         return self
 
     def predict_batch(self, log_type, logs):
@@ -272,50 +459,81 @@ class LogAnomalyModel:
         return model.suspicious_addresses(groups) if model and groups else {}
 
     def train_supervised(self, feedback):
-        """Human-feedback kayıtlarından denetimli model eğitir."""
+        """Human-feedback kayıtlarından, log servisi başına denetimli model eğitir ve ölçer."""
         grouped = {}
         for item in feedback:
-            if item.get("label") not in {"expected", "unexpected"}:
+            if not isinstance(item, dict) or item.get("label") not in {"expected", "unexpected"}:
                 continue
-            log_type = item.get("log_type")
-            if log_type:
-                grouped.setdefault(log_type, []).append(item)
+            text = _normalize_message(item.get("message"))
+            if item.get("log_type") and text:
+                # Aynı mesaj tek örnek sayılır ve son etiket geçerlidir. Kopyalar hem eğitim
+                # hem test katına düşseydi ölçüm yine olduğundan iyi görünürdü.
+                grouped.setdefault(str(item["log_type"]), {})[text] = int(item["label"] == "unexpected")
         self.supervised_models = {}
         self.last_metrics = {}
-        for log_type, items in grouped.items():
-            if len(items) < 2 or len({item["label"] for item in items}) < 2:
+        for log_type, examples in grouped.items():
+            texts, labels = list(examples), list(examples.values())
+            smallest_class = min(labels.count(0), labels.count(1))
+            if not smallest_class:
                 continue
-            vectorizer = TfidfVectorizer(max_features=400, ngram_range=(1, 2))
-            matrix = vectorizer.fit_transform([
-                NUMBER_TOKEN_PATTERN.sub("num", str(item.get("message") or "").lower())
-                for item in items
-            ])
-            labels = [1 if item["label"] == "unexpected" else 0 for item in items]
-            model = RandomForestClassifier(n_estimators=200, random_state=42, class_weight="balanced")
-            model.fit(matrix, labels)
-            predictions = model.predict(matrix)
-            precision = precision_score(labels, predictions, zero_division=0)
-            recall = recall_score(labels, predictions, zero_division=0)
-            tn, fp, fn, tp = confusion_matrix(labels, predictions, labels=[0, 1]).ravel()
-            self.supervised_models[log_type] = (vectorizer, model)
-            self.last_metrics[log_type] = {
-                "precision": round(float(precision), 4),
-                "recall": round(float(recall), 4),
-                "false_positive_rate": round(float(fp / (fp + tn)) if fp + tn else 0.0, 4),
-                "samples": len(items),
-            }
+            pipeline = make_pipeline(
+                TfidfVectorizer(max_features=400, ngram_range=(1, 2)),
+                RandomForestClassifier(n_estimators=200, random_state=42, class_weight="balanced"),
+            )
+            try:
+                metrics = self._cross_validate(pipeline, texts, labels, smallest_class)
+                pipeline.fit(texts, labels)
+            except ValueError:  # Mesajlarda kullanılabilir kelime yok (ör. yalnızca noktalama).
+                continue
+            self.supervised_models[log_type] = pipeline
+            self.last_metrics[log_type] = metrics
         return self
 
-    def predict_supervised(self, log_type, message):
-        model_pair = self.supervised_models.get(log_type)
-        if not model_pair:
-            return None
-        vectorizer, model = model_pair
-        matrix = vectorizer.transform([NUMBER_TOKEN_PATTERN.sub("num", str(message or "").lower())])
-        return {
-            "is_unexpected": bool(model.predict(matrix)[0]),
-            "probability": round(float(model.predict_proba(matrix)[0][1]), 4),
+    @staticmethod
+    def _cross_validate(pipeline, texts, labels, smallest_class):
+        """Her mesajı, onu görmeden eğitilmiş bir modelle tahmin edip başarıyı ölçer."""
+        metrics = {
+            "precision": None, "recall": None, "false_positive_rate": None,
+            "samples": len(texts), "evaluation": "insufficient_data",
         }
+        if smallest_class < MIN_FEEDBACK_PER_CLASS:
+            return metrics
+        folds = StratifiedKFold(min(MAX_FEEDBACK_FOLDS, smallest_class), shuffle=True, random_state=42)
+        predictions = cross_val_predict(pipeline, texts, labels, cv=folds)
+        tn, fp, _, _ = confusion_matrix(labels, predictions, labels=[0, 1]).ravel()
+        return {
+            **metrics,
+            "precision": round(float(precision_score(labels, predictions, zero_division=0)), 4),
+            "recall": round(float(recall_score(labels, predictions, zero_division=0)), 4),
+            "false_positive_rate": round(float(fp / (fp + tn)), 4),
+            "evaluation": f"{folds.get_n_splits()}-fold cross-validation",
+        }
+
+    def predict_supervised(self, log_type, messages):
+        """Her mesaj için geri bildirim modelinin görüşünü, görüş yoksa None döndürür."""
+        results = [None] * len(messages)
+        pipeline = self.supervised_models.get(log_type)
+        if pipeline is None:
+            return results
+        vectorizer = pipeline[0]
+        analyze = vectorizer.build_analyzer()
+        texts = {}
+        for index, message in enumerate(messages):
+            text = _normalize_message(message)
+            terms = set(analyze(text))
+            known = sum(term in vectorizer.vocabulary_ for term in terms)
+            # Hiç benzeri işaretlenmemiş bir mesaj hakkında tahmin yürütülmez.
+            if terms and known / len(terms) >= MIN_KNOWN_TERMS:
+                texts.setdefault(text, []).append(index)
+        if texts:
+            probabilities = pipeline.predict_proba(list(texts))[:, 1]
+            for indexes, probability in zip(texts.values(), probabilities):
+                for index in indexes:
+                    results[index] = {
+                        "is_unexpected": bool(probability >= 0.5),
+                        "probability": round(float(probability), 4),
+                    }
+        return results
 
     @staticmethod
     def quality_metrics(logs):
@@ -338,8 +556,8 @@ class LogAnomalyModel:
         """Basit TF-IDF merkez kayması: 0'a yakın değer benzer dağılım demektir."""
         if not previous_logs or not current_logs:
             return {"drift": 0.0, "status": "insufficient_data"}
-        previous_text = [" ".join(NUMBER_TOKEN_PATTERN.sub("num", str(log.get("message") or "").lower()).split()) for log in previous_logs]
-        current_text = [" ".join(NUMBER_TOKEN_PATTERN.sub("num", str(log.get("message") or "").lower()).split()) for log in current_logs]
+        previous_text = [_message_text(log) for log in previous_logs]
+        current_text = [_message_text(log) for log in current_logs]
         vectorizer = TfidfVectorizer(max_features=300)
         matrix = vectorizer.fit_transform(previous_text + current_text)
         previous_center = numpy.asarray(matrix[:len(previous_text)].mean(axis=0)).ravel()
@@ -348,6 +566,32 @@ class LogAnomalyModel:
         return {
             "drift": round(distance, 4),
             "status": "high" if distance >= 0.25 else "moderate" if distance >= 0.10 else "low",
+        }
+
+    @classmethod
+    def drift_over_time(cls, logs_by_source):
+        """Her kaynağın eski yarısını yeni yarısıyla karşılaştırır; genel sonuç en çok kayan kaynaktır.
+
+        Kaynaklar birbiriyle karşılaştırılmaz: SSH ile Apache satırlarının farklı olması drift değildir.
+        """
+        sources = {}
+        for title, logs in logs_by_source.items():
+            ordered = sorted(logs, key=lambda log: log["timestamp"])
+            midpoint = len(ordered) // 2
+            if midpoint < MIN_DRIFT_ROWS:
+                sources[title] = {"drift": 0.0, "status": "insufficient_data"}
+                continue
+            sources[title] = {
+                **cls.drift_metrics(ordered[:midpoint], ordered[midpoint:]),
+                "split_at": ordered[midpoint]["timestamp"].isoformat(sep=" ", timespec="seconds"),
+            }
+        measured = {title: item for title, item in sources.items() if item["status"] != "insufficient_data"}
+        if not measured:
+            return {"drift": 0.0, "status": "insufficient_data", "source": None, "sources": sources}
+        worst = max(measured, key=lambda title: measured[title]["drift"])
+        return {
+            "drift": measured[worst]["drift"], "status": measured[worst]["status"],
+            "source": worst, "sources": sources,
         }
 
     @staticmethod
@@ -376,6 +620,3 @@ class LogAnomalyModel:
             # İç ağ adresleri (ör. HDFS düğümleri) için ban önerilmez.
             "ban_recommended": score >= MEDIUM_RISK_SCORE and is_public_ip(log.get("ip")),
         }
-
-    def load(self):
-        raise ModelLoadError("Kalıcı model yükleme güvenlik nedeniyle devre dışı")

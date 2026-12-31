@@ -38,6 +38,11 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def utc_offset_minutes():
+    """Çoğu log satırı saat dilimi yazmaz; sunucu yerel saati bu farkla UTC'ye çevirir."""
+    return int(datetime.now().astimezone().utcoffset().total_seconds() // 60)
+
+
 def agent_identity(agent_id=None):
     return {
         "agent_id": agent_id or f"{socket.gethostname()}-{platform.system().lower()}",
@@ -129,6 +134,7 @@ class LogTailer:
                     "log_type": self.log_type,
                     "line": line[:16384],
                     "timestamp": utc_now(),
+                    "utc_offset_minutes": utc_offset_minutes(),
                 })
         return lines
 

@@ -1,6 +1,6 @@
 # Ayrıştırıcı testleri: örnek satırlar verilir, çıkan alanlar beklenenle karşılaştırılır.
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from parser import parse_line
 from parser.parser import _parse_syslog_timestamp
@@ -141,7 +141,13 @@ class LinuxTests(unittest.TestCase):
         self.assertEqual((log["service"], log["event"], log["ip"]), (
             "linux", "authentication_success", "192.0.2.10",
         ))
-        self.assertEqual(log["timestamp"].year, datetime.now().year)
+        # Yıl, bugünün tarihine göre bu yıl ya da geçen yıldır; örnek logun yılı (2005) değildir.
+        self.assertIn(log["timestamp"].year, (datetime.now().year - 1, datetime.now().year))
+
+    def test_live_linux_line_does_not_use_sample_log_year(self):
+        line = LINUX + "sudo: bob : TTY=pts/0 ; USER=root ; COMMAND=/bin/sh"
+        self.assertEqual(parse_line("linux", line)["timestamp"].year, 2005)
+        self.assertGreaterEqual(parse_line("linux", line, live=True)["timestamp"].year, datetime.now().year - 1)
 
     def test_journalctl_short_iso_authentication_failure(self):
         log = parse_line(
@@ -179,6 +185,11 @@ class AndroidAndBglTests(unittest.TestCase):
             (log["service"], log["timestamp"], log["level"], log["event"], log["component"]),
             ("android", datetime(log["timestamp"].year, 3, 17, 16, 13, 38, 811000), "ERROR", "android_fatal", "WindowManager"),
         )
+
+    def test_android_date_is_never_in_the_future(self):
+        tomorrow = datetime.now() + timedelta(days=2)
+        log = parse_line("android", f"{tomorrow:%m-%d} 16:13:38.811  1702  2395 I Wifi: x")
+        self.assertLess(log["timestamp"], datetime.now())
 
     def test_benign_words_do_not_become_alert_events(self):
         android = "03-17 16:13:38.811  1702  2395 "

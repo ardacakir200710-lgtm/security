@@ -13,6 +13,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 LOG_DIR = DATA_DIR / "logs"
 MODEL_DIR = DATA_DIR / "models"
+MODEL_FILE = MODEL_DIR / "log_anomaly.npz"
 STATIC_DIR = BASE_DIR / "web" / "static"
 BANS_FILE = DATA_DIR / "bans.json"
 INCIDENTS_FILE = DATA_DIR / "incidents.json"
