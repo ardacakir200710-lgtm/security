@@ -35,9 +35,21 @@ class SshTests(unittest.TestCase):
         self.check("pam_unix(sshd:auth): authentication failure; logname= ruser= rhost=1.2.3.4  user=root",
                    event="pam_authentication_failures", ip="1.2.3.4", username="root")
 
-    def test_break_in_attempt(self):
-        self.check("reverse mapping checking getaddrinfo for ns.example.com [1.2.3.4] failed - POSSIBLE BREAK-IN ATTEMPT!",
-                   event="possible_break_in", ip="1.2.3.4", username=None)
+    def test_reverse_dns_mismatch_is_informational(self):
+        host = "customer-187-141-143-180-sta.uninet-ide.com.mx"
+        reverse = "reverse mapping checking getaddrinfo for "
+        for message, ip, hostname in (
+            (f"{reverse}{host} [187.141.143.180] failed - POSSIBLE BREAK-IN ATTEMPT!", "187.141.143.180", host),
+            (f"{reverse}{host} [187.141.143.180] failed.", "187.141.143.180", host),
+            (f"{reverse}v6.example.com [2001:DB8:0::1] failed - POSSIBLE BREAK-IN ATTEMPT!", "2001:db8::1", "v6.example.com"),
+            (f"{reverse}bad.example.com [999.1.1.1] failed - POSSIBLE BREAK-IN ATTEMPT!", None, "bad.example.com"),
+            (f"{reverse}old.example.com failed - POSSIBLE BREAK-IN ATTEMPT!", None, "old.example.com"),
+            ("Address 1.2.3.4 maps to ns.example.com, but this does not map back to the address - POSSIBLE BREAK-IN ATTEMPT!",
+             "1.2.3.4", "ns.example.com"),
+        ):
+            with self.subTest(message=message):
+                self.check(message, event="reverse_dns_mismatch", level="INFO", ip=ip,
+                           hostname=hostname, username=None, remote_host=None)
 
     def test_disconnect(self):
         self.check("Received disconnect from 1.2.3.4: 11: Bye Bye [preauth]", event="connection_closed", ip="1.2.3.4")
@@ -168,6 +180,25 @@ class AndroidAndBglTests(unittest.TestCase):
             ("android", datetime(log["timestamp"].year, 3, 17, 16, 13, 38, 811000), "ERROR", "android_fatal", "WindowManager"),
         )
 
+    def test_benign_words_do_not_become_alert_events(self):
+        android = "03-17 16:13:38.811  1702  2395 "
+        bgl = "- 1117838570 2005.06.03 R02 2005-06-03-15.42.50.675872 R02 RAS KERNEL "
+        windows = "2016-09-28 04:30:30, "
+        for log_type, line, event in (
+            ("android", android + "I Wifi: mWifiDisplayScanRequested=false", "android_info"),
+            ("android", android + "I ActivityManager: ANR in com.example", "android_error"),
+            ("android", android + "W ActivityManager: Permission Denial: opening provider", "android_access_denied"),
+            ("bgl", bgl + "INFO 5 floating point alignment exceptions", "bgl_event"),
+            ("bgl", bgl + "INFO uncorrectable parity error", "bgl_hardware_event"),
+            ("bgl", bgl + "ERROR parity error corrected", "bgl_hardware_event"),
+            ("windows", windows + "Info  CBS  Completed with 0 errors", "windows_info"),
+            ("windows", windows + "Error  CBS  Failed to start", "windows_error"),
+            ("windows", windows + "Info  SEC  An account failed to log on", "windows_audit_failure"),
+            ("hdfs", "081109 203615 148 WARN dfs.DataNode: 10.0.0.1:50010:Got exception while serving blk_1", "hdfs_warning"),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(parse_line(log_type, line)["event"], event)
+
     def test_bgl(self):
         log = parse_line(
             "bgl",
@@ -177,7 +208,7 @@ class AndroidAndBglTests(unittest.TestCase):
         )
         self.assertEqual(
             (log["service"], log["timestamp"], log["level"], log["event"], log["component"]),
-            ("bgl", datetime(2005, 6, 3, 15, 42, 50, 675872), "INFO", "bgl_hardware_event", "RAS KERNEL"),
+            ("bgl", datetime(2005, 6, 3, 15, 42, 50, 675872), "INFO", "bgl_event", "RAS KERNEL"),
         )
 
 

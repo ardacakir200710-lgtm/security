@@ -16,7 +16,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Panel: http://127.0.0.1:8080. ML modeli ilk analizde otomatik eğitilir.
+Panel: http://127.0.0.1:8080. ML modeli her analizde otomatik eğitilir.
 Kalıcı pickle/joblib model yükleme güvenlik nedeniyle kullanılmaz; analizlerde
 güvenilir kaynak loglarından model bellekte eğitilir.
 
@@ -57,8 +57,9 @@ güvenilir kaynak loglarından model bellekte eğitilir.
 - **Testler:** `pip install -r requirements-dev.txt`, ardından `python -m unittest`.
   Canlı log entegrasyon testleri gerçek servis veya ağ kullanmadan
   `agent.log_simulator` tarafından üretilen biçimleri kullanır.
-- **Modeli yeniden eğitme:** `python -m ml` (sonra sunucuyu yeniden başlatın) veya
-  `POST /api/analyze?retrain=true`. Log dosyaları ya da ayrıştırıcı değişince gerekir.
+- **Modeli yeniden eğitme:** Ayrıca gerekmez; model her analizde güncel loglarla eğitilir.
+- **Bellek:** ML işleri `web/worker.py` ile ayrı ve kısa ömürlü bir süreçte çalışır.
+  scikit-learn/scipy sunucuya yüklenmez, iş bitince belleğin tamamı geri verilir.
 - **Human-feedback eğitimi:** `POST /api/model/feedback-retrain`
 - **Model karşılaştırması:** `GET /api/model/compare`
 - **Model veri kalitesi/drift:** `GET /api/model/data-quality`
@@ -73,7 +74,7 @@ güvenilir kaynak loglarından model bellekte eğitilir.
 
 1. **Kural:** 60 saniyede 5 veya daha fazla başarısız giriş (brute-force).
 2. **ML, IP davranışı:** Diğer adreslere göre olağandışı yoğun olan IP.
-3. **ML, nadir satır:** Logda çok seyrek görülen bir satırı üreten IP.
+3. **ML, nadir satır:** Logda çok seyrek görülen, aynı zamanda şüpheli bir olay üreten IP.
 
 Kural bulguları listede önce gelir. İç ağ adresleri ve alan adları önerilmez.
 
@@ -103,13 +104,13 @@ Eklenen dokuz kural:
 3. **Web exploit imzası:** URI'de SQLi, XSS veya path traversal için basit imzalar.
    Bu bir WAF değildir; kodlama çeşitlerini/bağlamı tamamen çözümlemez.
 4. **Şüpheli süreç bağlantısı:** `process_network_connection` ve
-   `destination_known:false` ya da `destination_reputation:"malicious"`.
+   `destination_known:false` (düşük) ya da `destination_reputation:"malicious"` (yüksek).
 5. **Olası veri çıkışı:** Bir hosttan 5 dakikada toplam en az 100 MiB `bytes_sent`.
 6. **Ağ bağlantı taraması:** Aynı IP'den 1 dakikada en az 100
-   `network_connection`/`new_connection` kaydı.
+   `network_connection`/`new_connection` kaydı; hedef bilgisi varsa en az 20 farklı hedef.
 7. **Olası HTTP flood:** Aynı IP'den 1 dakikada en az 120 HTTP isteği.
 8. **Olası ransomware davranışı:** Host/süreç başına 1 dakikada 30 dosya
-   değişikliği; `file_encrypted` olayı tek başına uyarı üretir.
+   değişikliği (orta); `file_encrypted` olayı tek başına kritik uyarı üretir.
 9. **Dağıtık HTTP flood göstergesi:** Aynı hosta 1 dakikada en az 600 HTTP
    isteğinin en az 10 farklı kaynak IP'den gelmesi ve bu kaynakların her birinin
    en az 10 istek üretmesi `possible_ddos` uyarısı üretir. Bu eşik bir sezgisel
@@ -126,6 +127,24 @@ yüküne göre kalibre edin. Örnek normalleştirilmiş kayıtlar:
 {"timestamp":"2026-12-30T12:00:00Z","service":"auditd","event":"file_change","host":"server-1","process_name":"app"}
 {"timestamp":"2026-12-30T12:00:00Z","service":"waf","event":"http_exploit_attempt","ip":"198.51.100.8","message":"WAF blocked request"}
 ```
+
+### Yanlış pozitifleri azaltan kararlar
+
+- **Ters DNS uyarısı:** OpenSSH'nin `reverse mapping checking getaddrinfo ... POSSIBLE
+  BREAK-IN ATTEMPT!` satırı yalnızca ters ve ileri DNS kayıtlarının uyuşmadığını
+  söyler, sızma kanıtı değildir. `reverse_dns_mismatch` (INFO) olarak ayrıştırılır.
+  Aynı IP 60 saniye içinde başarısız giriş veya geçersiz kullanıcı denemesi de
+  yaparsa IP başına tek, düşük önemli `ssh_reconnaissance` (T1595) uyarısı oluşur.
+  Kural OpenSSH, `auth.log` ve journald kaynaklarında aynı çalışır.
+- **Tekil HTTP yanıtları:** Tek 401/403/500/503 uyarı değildir. 401/403 için 5 dakikada
+  10, 500/503 için aynı hedefte 5 dakikada 20 yanıt aranır.
+- **Başarısız giriş:** Brute-force veya geçersiz kullanıcı yoksa bir adres en az 3
+  denemede rapora girer. Aynı denemenin PAM satırı ayrıca raporlanmaz.
+- **İşletim mesajları:** INFO düzeyindeki Windows bakım hataları, düzeltilmiş BGL
+  donanım hataları ve olağan Android uyarıları alarm değildir. HDFS aktarım
+  uyarıları aynı düğümde 5 dakikada 5 kez görülürse bildirilir.
+- **Kanıta göre önem:** Bilinmeyen hedefe bağlantı düşük, zararlı itibarlı hedef yüksek;
+  çok sayıda dosya değişikliği orta, `file_encrypted` kritiktir.
 
 ### Gerçek sistem loglarını bağlama
 
@@ -208,7 +227,11 @@ BGL biçimlerinin yanında `auth.log` ve journald biçiminde satırları
 bağlantı metadatasını örnekler. Canlı Telemetri sayfası sistem loglarını,
 endpoint ağ olaylarını ve bunlardan üretilen uyarıları ayrı akışlarda gösterir.
 Genel Bakış sayfası son sekiz canlı log kaydını, parser analizini ve varsa kural
-uyarılarını gösterir; veriler dört saniyede bir yenilenir.
+uyarılarını gösterir; veriler dört saniyede bir yenilenir. Aynı sayfadaki
+Şüpheli Davranışlar tablosu statik analiz sonuçlarıyla canlı log bulgularını
+birleştirir; canlı bulgular SSE ile anında eklenir ve `CANLI` etiketi taşır
+(`GET /api/telemetry/findings`). Canlı bulgular bellekte tutulur, sunucu yeniden
+başlayınca sıfırlanır.
 İstekler API'nin kayıt ve gövde boyutu sınırlarına göre otomatik bölünür; geçici
 HTTP hatalarında yeniden gönderim aynı olay kimliklerini kullanır.
 Bu klasör Git'e eklenmez.
@@ -230,11 +253,20 @@ denemek için ayrı bir terminalde çalıştırın:
 python3 -m agent.log_simulator --scenario ddos
 ```
 
+`python3 main.py` açıldığında simülatör ve ajan kendiliğinden başlar. Simülatör
+normal logların arasına rastgele zamanlarda (varsayılan aralıkla 10-30 sn'de bir) SSH
+brute-force, web taraması, SQLi imzası veya 403 denemeleri yazar; ajan bunları
+hemen okur. Yalnızca normal log üretmek için:
+
+```bash
+SENTINEL_SIMULATOR_SCENARIO=normal python3 main.py
+```
+
 Bu komut ağa trafik göndermez; yalnızca test için 10 ayrılmış TEST-NET kaynak
 adresinden toplam 600 Apache biçimli erişim satırını canlı loga ekler. Ajan
 satırları alıp `possible_ddos` uyarısını üretmelidir. Kural 60 saniyede aynı
-host için en az 600 HTTP isteği ve en az 10 farklı kaynak gerektirir. Normal
-geliştirme simülatörü saldırı senaryosu üretmez. Tek kaynaklı `http_flood`
+host için en az 600 HTTP isteği ve en az 10 farklı kaynak gerektirir. Otomatik
+simülatör bu yoğunlukta DDoS trafiği üretmez. Tek kaynaklı `http_flood`
 sayımı ise aynı hedef ve URI için yapılır; farklı sayfalara giden istekler
 birbirine eklenmez.
 

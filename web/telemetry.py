@@ -8,10 +8,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from detector import Detector, is_suspicious
-from ip_utils import normalize_ip
+from config import SIMULATED_LOG_FILES
+from detector import FAILED_EVENTS, Detector, is_suspicious, mitre_for_event
+from ip_utils import is_bannable_ip, normalize_ip
 from parser import parse_line
 from parser.parser import PARSERS
+
+from .analysis import SEVERITY_BY_LEVEL, is_reportable, score_finding
 
 MAX_BATCH_SIZE = 100
 MAX_BODY_SIZE = 1024 * 1024
@@ -21,6 +24,9 @@ MAX_SEEN_EVENT_IDS = 10000
 MAX_AGENTS = 250
 MAX_NETWORK_KEYS = 5000
 MAX_FIRED_KEYS = 2000
+MAX_FINDINGS = 500
+# Log türü -> panelde statik analizle ortak kullanılan kaynak adı ("ssh" -> "OpenSSH").
+SOURCE_TITLES = {log_type: title for title, (log_type, _) in SIMULATED_LOG_FILES.items()}
 OFFLINE_AFTER = timedelta(seconds=45)
 NETWORK_WINDOW = timedelta(seconds=60)
 CONNECTION_BURST_THRESHOLD = 30
@@ -162,6 +168,9 @@ class TelemetryStore:
         self._network_windows = OrderedDict()
         self._network_event_sequence = 0
         self._fired_alerts = OrderedDict()
+        # (ajan, log türü, adres, olay) -> canlı şüpheli davranış özeti.
+        self._findings = OrderedDict()
+        self._findings_version = 0
         self._total_events = 0
         self._total_alerts = 0
         self._last_updated = None
@@ -267,6 +276,7 @@ class TelemetryStore:
                 for key, value in detector.brute_force_alarms.items()
             }
             detector.analyze(parsed)
+            self._update_findings(record, parsed, detector, event_time)
             event_name = parsed.get("event") or "log_line"
             severity = LEVEL_SEVERITY.get(parsed.get("level"), "low")
             if is_suspicious(event_name) and event_name not in {
@@ -275,9 +285,8 @@ class TelemetryStore:
                 severity = max(severity, "medium", key=("low", "medium", "high", "critical").index)
             new_alerts = []
             if event_name in {
-                "forbidden_access", "http_unauthorized", "http_internal_error",
-                "http_unavailable", "possible_break_in", "windows_audit_failure",
-                "windows_access_denied", "process_crash", "out_of_memory",
+                "windows_audit_failure", "windows_access_denied",
+                "process_crash", "out_of_memory",
             }:
                 new_alerts.append(self._add_alert(
                     record, event_time, event_name, severity,
@@ -331,6 +340,87 @@ class TelemetryStore:
         agent["event_count"] += event_weight
         return len(entry["alerts"])
 
+    def _update_findings(self, record, parsed, detector, event_time):
+        """Şüpheli olayı ve tetiklenen kuralları canlı bulgu özetlerine işler."""
+        event = parsed.get("event")
+        address = parsed.get("ip") or parsed.get("remote_host")
+        repeat = parsed.get("repeat", 1)
+        if is_suspicious(event):
+            event_type = "failed_login" if event in FAILED_EVENTS else event
+            finding = self._touch_finding(
+                record, event_type, parsed, address, event_time,
+                parsed.get("message") or record["line"],
+            )
+            finding["count"] += repeat
+            finding["base_severity"] = SEVERITY_BY_LEVEL.get(parsed.get("level"), "medium")
+            if event_type == "failed_login":
+                alarm = detector.brute_force_alarms.get((parsed["service"], address))
+                if alarm:
+                    finding["type"] = "BRUTE_FORCE"
+                    finding["base_severity"] = alarm["severity"]
+                    finding["attempts_in_window"] = alarm["attempts"]
+                    finding["window_seconds"] = int(detector.window.total_seconds())
+        for alert in detector.triggered_rules:
+            finding = self._touch_finding(
+                record, alert["type"], parsed, alert["ip"] or alert["remote_host"],
+                event_time, alert["message"], ip=alert["ip"],
+            )
+            finding["count"] = max(finding["count"], alert["count"])
+            # Kural uyarılarının önemi ve puanı kuralın kendisinde tanımlıdır.
+            finding["severity"] = alert["severity"]
+            finding["risk_score"] = alert["risk_score"]
+
+    def _touch_finding(self, record, event_type, parsed, address, event_time, message, **extra):
+        key = (record["agent_id"], record["log_type"], address, event_type)
+        finding = self._findings.get(key)
+        if finding is None:
+            if len(self._findings) >= MAX_FINDINGS:
+                self._findings.popitem(last=False)
+            finding = self._findings[key] = {
+                "type": event_type,
+                "mitre": mitre_for_event(event_type),
+                "source": SOURCE_TITLES.get(record["log_type"], record["log_type"]),
+                "service": parsed["service"],
+                "ip": parsed.get("ip"),
+                "remote_host": address,
+                "count": 0,
+                "live": True,
+                "agent_id": record["agent_id"],
+            }
+        finding.update({
+            "timestamp": event_time.isoformat(timespec="seconds"),
+            "message": str(message)[:1000],
+            **extra,
+        })
+        self._findings.move_to_end(key)
+        self._findings_version += 1
+        return finding
+
+    @property
+    def findings_version(self):
+        with self._lock:
+            return self._findings_version
+
+    def findings(self):
+        """Canlı bulguları statik analizdeki security_report biçiminde döndürür."""
+        with self._lock:
+            entries = [(key, dict(finding)) for key, finding in reversed(self._findings.items())]
+        event_types = {}
+        for (agent_id, log_type, address, event_type), _ in entries:
+            event_types.setdefault((agent_id, log_type, address), set()).add(event_type)
+        items = []
+        for key, item in entries:
+            base_severity = item.pop("base_severity", None)
+            related = event_types[key[:3]]
+            if not is_reportable(key[3], item["count"], related, item["type"] == "BRUTE_FORCE"):
+                continue
+            if "risk_score" not in item:
+                item["risk_score"], item["severity"] = score_finding(
+                    base_severity, item["count"], item["source"], len(related),
+                )
+            items.append(item)
+        return {"count": len(items), "items": items}
+
     def _add_alert(self, record, timestamp, alert_type, severity, message, *, ip=None):
         alert = {
             "id": str(uuid4()),
@@ -347,6 +437,9 @@ class TelemetryStore:
         return alert
 
     def _network_rules(self, record, entry, timestamp):
+        # Yerel servislerin (ajanın kendisi dahil) loopback bağlantıları saldırı göstergesi değildir.
+        if not is_bannable_ip(record["remote_ip"]):
+            return []
         process = record["process_name"] or "unknown"
         common_key = (
             record["agent_id"], record["pid"], process,

@@ -17,6 +17,14 @@
     return body;
   }
 
+  // Statik rapordaki "YYYY-AA-GG SS:DD:ss" biçimine çevirir; tablo bu metne göre sıralanır.
+  function formatLocalTimestamp(value) {
+    const date = new Date(value);
+    const pad = number => String(number).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+      + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
   function Panel(title, subtitle, content, actions) {
     return h("article", { className: "panel" },
       h("header", { className: "panel-header" },
@@ -518,7 +526,7 @@
               const item = await request(`/api/bans/${encodeURIComponent(report.address)}?reason=${encodeURIComponent("SOC güvenlik raporu")}`, { method: "POST" });
               window.alert(`${item.item.ip} ban listesine eklendi`);
               onBanned?.();
-              closeReport();
+              onClose();
             } catch (error) {
               window.alert(error.message);
             }
@@ -540,6 +548,7 @@
     const [theme, setTheme] = useState(localStorage.getItem("sentinel-theme") || "dark");
     const [page, setPage] = useState("overview");
     const [status, setStatus] = useState({ source_titles: [], sources: {} });
+    const [liveFindings, setLiveFindings] = useState([]);
     const [incidents, setIncidents] = useState([]);
     const [audit, setAudit] = useState([]);
     const [models, setModels] = useState([]);
@@ -554,6 +563,7 @@
     const [analysisRunning, setAnalysisRunning] = useState(false);
     const [sourceProgress, setSourceProgress] = useState({});
     const sourceCountRef = useRef(0);
+    const liveFindingsRequest = useRef({ loading: false, stale: false });
 
     sourceCountRef.current = status.source_titles.length || sourceCountRef.current;
     const [modalClosing, setModalClosing] = useState(false);
@@ -580,6 +590,31 @@
         ).sort((left, right) => right.score - left.score));
       } catch (error) {
         setToast(error.message);
+      }
+    }
+
+    // Art arda gelen SSE olayları tek isteğe iner; istek sürerken gelen olay
+    // kaybolmaz, bitince bir kez daha yüklenir.
+    async function loadLiveFindings() {
+      const state = liveFindingsRequest.current;
+      if (state.loading) {
+        state.stale = true;
+        return;
+      }
+      state.loading = true;
+      try {
+        do {
+          state.stale = false;
+          const result = await request("/api/telemetry/findings");
+          setLiveFindings(result.items.map(item => ({
+            ...item,
+            timestamp: formatLocalTimestamp(item.timestamp),
+          })));
+        } while (state.stale);
+      } catch (error) {
+        setToast(error.message);
+      } finally {
+        state.loading = false;
       }
     }
 
@@ -613,9 +648,17 @@
       loadOperations();
       loadBans();
       const stream = new EventSource("/api/events");
-      stream.onopen = loadStatus;
+      stream.onopen = () => {
+        loadStatus();
+        loadLiveFindings();
+      };
       stream.onmessage = event => {
         const data = JSON.parse(event.data);
+        if (data.type === "telemetry_findings") loadLiveFindings();
+        if (data.type === "resync") {
+          loadStatus();
+          loadLiveFindings();
+        }
         if (data.type === "analysis_start") {
           setAnalysisRunning(true);
           setAnalysisProgress(0);
@@ -654,27 +697,36 @@
 
     const reports = useMemo(() => {
       const grouped = new Map();
-      Object.values(status.sources).forEach(result => {
-        (result.security_report || []).forEach(item => {
-          const key = item.ip || item.remote_host || "Adres belirtilmedi";
-          if (!grouped.has(key)) grouped.set(key, { address: key, entries: [], timestamp: "" });
-          const report = grouped.get(key);
-          report.entries.push(item);
-          if (item.timestamp > report.timestamp) report.timestamp = item.timestamp;
-        });
+      const findings = [
+        ...liveFindings,
+        ...Object.values(status.sources).flatMap(result => result.security_report || []),
+      ];
+      findings.forEach(item => {
+        const key = item.ip || item.remote_host || "Adres belirtilmedi";
+        if (!grouped.has(key)) grouped.set(key, { address: key, entries: [], timestamp: "" });
+        const report = grouped.get(key);
+        report.entries.push(item);
+        if (item.timestamp > report.timestamp) report.timestamp = item.timestamp;
       });
       return [...grouped.values()].map(report => {
         const highestRiskEntry = report.entries.reduce((highest, item) =>
           (item.risk_score || 0) > (highest.risk_score || 0) ? item : highest);
         return {
           ...report,
-          summary: report.entries.map(item => item.type).join(", "),
+          live: report.entries.some(item => item.live),
+          summary: [...new Set(report.entries.map(item => item.type))].join(", "),
           source: [...new Set(report.entries.map(item => item.source))].join(", "),
           severity: highestRiskEntry?.severity || "low",
           risk: Math.max(...report.entries.map(item => item.risk_score || 0)),
         };
       });
-    }, [status.sources]);
+    }, [status.sources, liveFindings]);
+
+    // Canlı akış, statik analizde olmayan kaynaklar da (auth.log, journald) getirebilir.
+    const reportSources = [...new Set([
+      ...status.source_titles,
+      ...liveFindings.map(item => item.source),
+    ])];
 
     const filteredReports = reports.filter(report => {
       const haystack = `${report.address} ${report.summary} ${report.source}`.toLowerCase();
@@ -783,7 +835,7 @@
           setSource(event.target.value);
         } },
           h("option", { value: "" }, "Tüm log türleri"),
-          ...status.source_titles.map(title => h("option", { key: title, value: title }, title))),
+          ...reportSources.map(title => h("option", { key: title, value: title }, title))),
         h("select", { value: severity, onChange: event => {
           setPageNumber(1);
           setSeverity(event.target.value);
@@ -814,7 +866,8 @@
                 if (event.key === "Enter" || event.key === " ") setSelectedReport(report);
               },
             },
-              h("td", { className: "ip" }, report.address),
+              h("td", { className: "ip" }, report.address,
+                report.live && h("span", { className: "badge live-badge" }, "CANLI")),
               h("td", { className: "event-name" }, report.summary),
               h("td", null, report.source),
               h("td", null, h("span", { className: `severity-badge severity-${report.severity}` }, report.severity)),
@@ -837,7 +890,7 @@
         h("section", { className: "metrics" }, metricCards),
         h(OverviewLiveLogs, { onOpenTelemetry: () => setPage("telemetry") }),
         h("section", { className: "dashboard-grid" },
-          BarChart("Kaynaklara Göre Şüpheli Davranış", status.source_titles.map(title => ({
+          BarChart("Kaynaklara Göre Şüpheli Davranış", reportSources.map(title => ({
             label: title,
             value: reports.filter(report => report.entries.some(item => item.source === title)).length,
           }))),
@@ -845,7 +898,7 @@
             label,
             value: reports.filter(report => report.severity === label).length,
           })))),
-        Panel("Şüpheli Davranışlar", "Arama, filtreleme ve adres bazlı inceleme",
+        Panel("Şüpheli Davranışlar", "Statik analiz ve canlı log bulguları · yeni bulgular anında eklenir",
           h("div", null,
             filterControls,
             table,

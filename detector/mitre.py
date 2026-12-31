@@ -5,7 +5,8 @@ MITRE_BY_EVENT = {
     "failed_login": [("T1110", "Brute Force", "Credential Access")],
     "authentication_failure": [("T1110", "Brute Force", "Credential Access")],
     "invalid_user": [("T1087", "Account Discovery", "Discovery")],
-    "possible_break_in": [("T1595", "Active Scanning", "Reconnaissance")],
+    # Yalnızca ters DNS uyuşmazlığı + şüpheli SSH denemesi korelasyonu; tekil DNS uyarısı eşlenmez.
+    "ssh_reconnaissance": [("T1595", "Active Scanning", "Reconnaissance")],
     "forbidden_access": [("T1083", "File and Directory Discovery", "Discovery")],
     "http_unauthorized": [("T1190", "Exploit Public-Facing Application", "Initial Access")],
     "http_internal_error": [("T1499", "Endpoint Denial of Service", "Impact")],

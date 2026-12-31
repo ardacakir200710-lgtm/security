@@ -12,16 +12,14 @@ from config import (
     LOG_FILES, MODEL_REGISTRY_FILE, STATIC_DIR, TELEMETRY_API_KEY,
 )
 from ip_utils import is_bannable_ip, normalize_ip
-from ml import LogAnomalyModel
-from parser import parse_line
 
-from .analysis import AnalysisRunner
 from .bans import BanStore
 from .events import EventBroker
 from .incidents import INCIDENT_STATUSES, IncidentStore
 from .ops import AuditStore, FeedbackStore, ModelRegistry
 from .security import protect_panel
 from .telemetry import MAX_BODY_SIZE, TelemetryError, TelemetryStore
+from .worker import WorkerAnalysisRunner, data_quality, train_feedback
 
 # Web sunucusu ve API adresleri. Asıl iş analysis, bans, events ve security modüllerindedir.
 app = FastAPI(title="Sentinel Security Operations")
@@ -33,7 +31,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # Bu üç nesne sunucu açılırken bir kez oluşturulur ve tüm istekler tarafından paylaşılır.
 broker = EventBroker()
-runner = AnalysisRunner(LOG_FILES, broker)
+runner = WorkerAnalysisRunner(LOG_FILES, broker)
 ban_store = BanStore(BANS_FILE)
 incident_store = IncidentStore(INCIDENTS_FILE)
 audit_store = AuditStore(AUDIT_FILE)
@@ -96,10 +94,20 @@ async def ingest_telemetry(
         payload = json.loads(raw_body)
     except (ValueError, UnicodeDecodeError) as exc:
         raise HTTPException(400, "Payload geçerli JSON değil") from exc
+    previous_version = telemetry_store.findings_version
     try:
-        return telemetry_store.ingest_batch(payload)
+        result = telemetry_store.ingest_batch(payload)
     except TelemetryError as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc
+    # Şüpheli Davranışlar tablosu bu olayla yenilenir; normal satırlar olay üretmez.
+    if telemetry_store.findings_version != previous_version:
+        broker.publish("telemetry_findings")
+    return result
+
+
+@app.get("/api/telemetry/findings")
+def telemetry_findings():
+    return telemetry_store.findings()
 
 
 @app.get("/api/telemetry/summary")
@@ -234,30 +242,19 @@ def register_model(version: str = Query(..., max_length=50), precision: float = 
 
 @app.post("/api/model/feedback-retrain")
 def retrain_from_feedback():
-    model = LogAnomalyModel()
-    model.train_supervised(feedback_store.items)
-    if not model.supervised_models:
+    items = list(feedback_store.items)
+    all_metrics = train_feedback(items)
+    if not all_metrics:
         raise HTTPException(400, "Yeterli ve iki sınıflı human-feedback bulunamadı")
-    for version, metrics in model.last_metrics.items():
+    for version, metrics in all_metrics.items():
         model_registry.register(f"feedback-{version}", metrics, {"name": "human-feedback"})
-    audit_store.record("panel", "feedback_retrain", "feedback", {"samples": len(feedback_store.items)})
-    return {"accepted": True, "metrics": model.last_metrics}
+    audit_store.record("panel", "feedback_retrain", "feedback", {"samples": len(items)})
+    return {"accepted": True, "metrics": all_metrics}
 
 
 @app.get("/api/model/data-quality")
 def model_data_quality():
-    parsed = []
-    for log_type, path in LOG_FILES.values():
-        try:
-            with path.open("r", encoding="utf-8", errors="replace") as handle:
-                parsed.extend(log for log in (parse_line(log_type, line) for line in handle) if log)
-        except OSError:
-            continue
-    midpoint = len(parsed) // 2
-    return {
-        "quality": LogAnomalyModel.quality_metrics(parsed),
-        "drift": LogAnomalyModel.drift_metrics(parsed[:midpoint], parsed[midpoint:]),
-    }
+    return data_quality(LOG_FILES)
 
 
 @app.get("/api/incidents")

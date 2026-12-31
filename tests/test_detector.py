@@ -2,8 +2,9 @@
 import unittest
 from datetime import datetime, timedelta
 
-from detector import Detector, detect_attack
-from detector.rules import HTTP_RATE_THRESHOLD
+from detector import Detector, detect_attack, is_suspicious, mitre_for_event
+from detector.rules import HTTP_RATE_THRESHOLD, HTTP_SERVER_ERROR_THRESHOLD
+from parser import parse_line
 
 START = datetime(2026, 1, 1)
 KEY = ("ssh", "1.2.3.4")
@@ -47,6 +48,139 @@ class BruteForceTests(unittest.TestCase):
     def test_hostname_source(self):
         logs = (failed_login(i, ip=None, remote_host="evil.example") for i in range(5))
         self.assertIn(("ssh", "evil.example"), self.analyze(*logs))
+
+
+class ReverseDnsCorrelationTests(unittest.TestCase):
+    IP = "187.141.143.180"
+    DNS = (
+        "reverse mapping checking getaddrinfo for customer-187-141-143-180-sta.uninet-ide.com.mx "
+        "[187.141.143.180] failed - POSSIBLE BREAK-IN ATTEMPT!"
+    )
+    INVALID = "Invalid user admin from 187.141.143.180"
+    FAILED = "Failed password for root from 187.141.143.180 port 22 ssh2"
+    ACCEPTED = "Accepted password for bob from 187.141.143.180 port 22 ssh2"
+
+    def analyze(self, *entries, detector=None):
+        detector = detector or Detector()
+        for second, message in entries:
+            log = parse_line("ssh", f"Dec 10 10:{second // 60:02}:{second % 60:02} h sshd[1]: {message}")
+            detector.analyze(log)
+        return detector
+
+    def assert_quiet(self, detector):
+        self.assertEqual((detector.rule_alerts, dict(detector.brute_force_alarms)), ([], {}))
+
+    def test_single_or_repeated_warning_is_quiet(self):
+        detector = self.analyze(*((second, self.DNS) for second in range(30)))
+        self.assert_quiet(detector)
+        self.assertEqual(dict(detector.attack_types), {})
+        self.assertFalse(is_suspicious("reverse_dns_mismatch"))
+        self.assertEqual(mitre_for_event("reverse_dns_mismatch"), [])
+
+    def test_suspicious_ssh_in_window_creates_one_low_alert_in_any_order(self):
+        for entries in (
+            [(0, self.DNS), (10, self.INVALID)],
+            [(0, self.DNS), (60, self.FAILED)],
+            [(0, self.FAILED), (10, self.DNS)],
+            [(10, self.INVALID), (0, self.DNS)],
+            [(0, self.DNS), (1, self.INVALID), (2, self.FAILED), (3, self.DNS), (4, self.FAILED)],
+        ):
+            with self.subTest(entries=entries):
+                alert, = self.analyze(*entries).rule_alerts
+                self.assertEqual((alert["type"], alert["severity"], alert["ip"]), ("ssh_reconnaissance", "low", self.IP))
+                self.assertEqual([item["id"] for item in alert["mitre"]], ["T1595"])
+
+    def test_auth_log_and_journald_lines_are_correlated(self):
+        formats = {
+            "auth": "Dec 10 10:00:{:02} h {}[1]: {}",
+            "journal": "2026-12-10T10:00:{:02}.000000+00:00 h {}[1]: {}",
+        }
+        failed_pam = "pam_unix(sshd:auth): authentication failure; logname= rhost=187.141.143.180  user=root"
+        for log_type, template in formats.items():
+            for process in ("sshd", "sshd-session"):
+                for suspicious in (self.INVALID, self.FAILED, failed_pam):
+                    with self.subTest(log_type=log_type, process=process, message=suspicious):
+                        detector = Detector()
+                        dns = parse_line(log_type, template.format(0, process, self.DNS))
+                        self.assertEqual((dns["event"], dns["level"], dns["ip"]), ("reverse_dns_mismatch", "INFO", self.IP))
+                        self.assertTrue(dns["hostname"].endswith("uninet-ide.com.mx"))
+                        detector.analyze(dns)
+                        self.assert_quiet(detector)
+                        detector.analyze(parse_line(log_type, template.format(5, process, suspicious)))
+                        alert, = detector.rule_alerts
+                        self.assertEqual((alert["type"], alert["severity"]), ("ssh_reconnaissance", "low"))
+            # Başka bir programın aynı metni yazması SSH olayı sayılmaz.
+            other = parse_line(log_type, template.format(0, "myapp", self.INVALID))
+            self.assertIsNone(other["event"])
+
+    def test_outside_window_other_ip_or_normal_events_are_quiet(self):
+        for entries in (
+            [(0, self.DNS), (61, self.INVALID)],
+            [(0, self.FAILED), (61, self.DNS)],
+            [(0, self.DNS), (5, self.ACCEPTED)],
+            [(0, self.DNS), (5, "Invalid user admin from 1.2.3.4")],
+        ):
+            with self.subTest(entries=entries):
+                self.assert_quiet(self.analyze(*entries))
+
+    def test_brute_force_alarm_stays_critical(self):
+        detector = self.analyze((0, self.DNS), *((second, self.FAILED) for second in range(1, 6)))
+        self.assertEqual(detector.brute_force_alarms[("ssh", self.IP)]["severity"], "critical")
+        self.assertEqual(len(detector.rule_alerts), 1)
+
+    def test_reset_clears_correlation_state(self):
+        detector = self.analyze((0, self.DNS))
+        detector.reset_analysis_state()
+        self.assertEqual(len(detector._ssh_signals), 0)
+        self.assert_quiet(self.analyze((5, self.INVALID), detector=detector))
+
+
+class FalsePositiveTests(unittest.TestCase):
+    def analyze(self, count, event, **fields):
+        detector = Detector()
+        for index in range(count):
+            values = {key: value(index) if callable(value) else value for key, value in fields.items()}
+            detector.analyze({"service": "test", "event": event, "timestamp": START, "repeat": 1, **values})
+        return detector.rule_alerts
+
+    def test_plain_text_select_from_is_not_sql_injection(self):
+        for uri, expected in (
+            ("/select-seats-from-paris", 0), ("/search?q=select+shoes+from+italy", 0),
+            ("/?q=select+*+from+users", 1), ("/?q=1+union+all+select+x", 1),
+            ("/?id=1%27%3B+select+password+from+users", 1), ("/?q=select+id,name+from+users", 1),
+        ):
+            with self.subTest(uri=uri):
+                self.assertEqual(len(self.analyze(1, "http_request", request_uri=uri)), expected)
+
+    def test_single_http_errors_are_not_suspicious_but_bursts_are(self):
+        for event in ("http_unauthorized", "forbidden_access", "http_internal_error", "http_unavailable"):
+            self.assertFalse(is_suspicious(event))
+        self.assertEqual(self.analyze(HTTP_SERVER_ERROR_THRESHOLD - 1, "http_unavailable", ip="1.2.3.4"), [])
+        alert, = self.analyze(HTTP_SERVER_ERROR_THRESHOLD, "http_unavailable", ip="1.2.3.4")
+        self.assertEqual((alert["type"], alert["ip"]), ("http_server_errors", None))
+
+    def test_hdfs_warnings_need_a_burst(self):
+        self.assertEqual(self.analyze(4, "hdfs_warning", ip="10.0.0.1"), [])
+        self.assertEqual(self.analyze(5, "hdfs_warning", ip="10.0.0.1")[0]["type"], "hdfs_exception")
+
+    def test_many_connections_to_one_target_are_not_a_scan(self):
+        common = {"ip": "1.2.3.4", "destination_ip": "10.0.0.1"}
+        self.assertEqual(self.analyze(200, "network_connection", destination_port=443, **common), [])
+        self.assertEqual(
+            self.analyze(100, "network_connection", destination_port=lambda index: index + 1, **common)[0]["type"],
+            "network_scan",
+        )
+
+    def test_severity_depends_on_evidence(self):
+        network = {"process_name": "app", "destination_ip": "203.0.113.8"}
+        for count, event, fields, severity in (
+            (1, "process_network_connection", {**network, "destination_known": False}, "low"),
+            (1, "process_network_connection", {**network, "destination_reputation": "malicious"}, "high"),
+            (30, "file_change", {"process_name": "make"}, "medium"),
+            (1, "file_encrypted", {"process_name": "x"}, "critical"),
+        ):
+            with self.subTest(event=event, severity=severity):
+                self.assertEqual(self.analyze(count, event, **fields)[0]["severity"], severity)
 
 
 class AttackDetectionTests(unittest.TestCase):

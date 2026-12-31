@@ -5,7 +5,9 @@ from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Mapping, Optional
-from urllib.parse import unquote
+from urllib.parse import unquote_plus
+
+from ip_utils import normalize_ip
 
 # Aynı adresten 60 saniye içinde 5 başarısız giriş brute-force sayılır.
 THRESHOLD = 5
@@ -17,39 +19,45 @@ HTTP_RATE_THRESHOLD = 120
 HTTP_DDOS_THRESHOLD = 600
 HTTP_DDOS_SOURCE_THRESHOLD = 10
 HTTP_DDOS_MIN_SOURCE_REQUESTS = 10
+HTTP_SERVER_ERROR_THRESHOLD = 20
+HDFS_WARNING_THRESHOLD = 5
 NETWORK_CONNECTION_THRESHOLD = 100
+# Hedef bilgisi olan kayıtlarda tarama sayılması için gereken farklı hedef (adres, port) sayısı.
+NETWORK_SCAN_TARGET_THRESHOLD = 20
 FILE_CHANGE_THRESHOLD = 30
 LARGE_EGRESS_BYTES = 100 * 1024 * 1024
 CORRELATION_WINDOW = timedelta(minutes=1)
 EGRESS_WINDOW = timedelta(minutes=5)
 WEB_ATTACK_PATTERN = re.compile(
-    r"(?:\bunion\s+select\b|\bselect\b.{0,40}\bfrom\b|"
+    # "select ... from" düz metinde de geçer; SQL'e özgü bir sütun ifadesi ya da kaçış aranır.
+    r"(?:\bunion\s+(?:all\s+)?select\b|"
+    r"\bselect\s+(?:\*|[\w.]+\s*\(|[\w.]+(?:\s*,\s*[\w.]+)+).{0,40}\bfrom\b|"
+    r"['\";(]\s*select\b.{1,60}\bfrom\b|"
     r"<\s*script\b|javascript\s*:|(?:\.\./|%2e%2e%2f))",
     re.IGNORECASE,
 )
 
 # Brute-force sayımına giren başarısız girişler.
 FAILED_EVENTS = frozenset({"failed_login", "authentication_failure"})
-# Tek başına raporlanan diğer şüpheli olaylar.
+# Ters DNS uyuşmazlığını aktif keşif göstergesine çeviren, aynı IP'den gelen SSH olayları.
+SSH_SERVICES = frozenset({"ssh", "linux", "journal"})
+SSH_SUSPICIOUS_EVENTS = FAILED_EVENTS | {"invalid_user", "pam_authentication_failures"}
+# Tek başına raporlanan diğer şüpheli olaylar. Tekil 401/403/5xx yanıtları, ters DNS
+# uyuşmazlığı ve bilgi/uyarı düzeyindeki işletim mesajları olağandır; burada yer almaz,
+# gerekiyorsa _apply_additional_rules içindeki yoğunluk kurallarıyla değerlendirilir.
 ALERT_EVENTS = frozenset({
+    "android_access_denied",
     "android_error",
     "android_fatal",
-    "android_warning",
     "bgl_error",
     "bgl_fatal",
     "bgl_hardware_event",
     "bgl_warning",
-    "forbidden_access",
     "hdfs_exception",
-    "http_unauthorized",
-    "http_internal_error",
-    "http_unavailable",
     "invalid_user",
     "pam_authentication_failures",
-    "possible_break_in",
     "process_crash",
     "out_of_memory",
-    "windows_failure",
     "windows_error",
     "windows_access_denied",
     "windows_audit_failure",
@@ -73,8 +81,6 @@ def detect_ssh_attack(log: Mapping[str, Any]) -> Optional[str]:
         return "credential_attack"
     if event == "invalid_user":
         return "account_enumeration"
-    if event == "possible_break_in":
-        return "reconnaissance"
     return None
 
 
@@ -82,8 +88,6 @@ def detect_apache_attack(log: Mapping[str, Any]) -> Optional[str]:
     event = log.get("event")
     if event in {"http_unauthorized", "forbidden_access"}:
         return "unauthorized_access"
-    if event in {"http_unavailable", "http_internal_error"}:
-        return "denial_of_service"
     return None
 
 
@@ -91,8 +95,8 @@ def detect_linux_attack(log: Mapping[str, Any]) -> Optional[str]:
     event = log.get("event")
     if event in FAILED_EVENTS:
         return "credential_attack"
-    if event == "possible_break_in":
-        return "reconnaissance"
+    if event == "invalid_user":
+        return "account_enumeration"
     if event in {"process_crash", "out_of_memory"}:
         return "availability_attack"
     return None
@@ -102,31 +106,24 @@ def detect_hdfs_attack(log: Mapping[str, Any]) -> Optional[str]:
     event = log.get("event")
     if event == "hdfs_exception":
         return "distributed_service_disruption"
-    if event in {"block_deleted", "block_transfer"}:
-        return "data_integrity_attack"
     return None
 
 
 def detect_windows_attack(log: Mapping[str, Any]) -> Optional[str]:
     event = log.get("event")
-    if event in {"windows_audit_failure", "windows_failure"}:
+    if event == "windows_audit_failure":
         return "authentication_attack"
     if event == "windows_access_denied":
         return "unauthorized_access"
-    if event in {"windows_error", "windows_warning"}:
-        return "system_compromise_attempt"
     return None
 
 
 def detect_android_attack(log: Mapping[str, Any]) -> Optional[str]:
     event = log.get("event")
-    message = str(log.get("message") or "").lower()
-    if "permission denied" in message or "security exception" in message:
+    if event == "android_access_denied":
         return "unauthorized_access"
     if event == "android_fatal":
         return "application_disruption"
-    if event == "android_error":
-        return "application_compromise_attempt"
     return None
 
 
@@ -179,6 +176,10 @@ class Detector:
         self.threshold = threshold
         self.window = window
         self.state_limit = max(1, state_limit)
+        self.reset_analysis_state()
+
+    def reset_analysis_state(self) -> None:
+        """Tüm sayaçları, alarmları ve korelasyon pencerelerini sıfırlar."""
         # Counter, olmayan anahtar için 0 döndüren bir sayaç sözlüğüdür.
         self.level_counts = Counter()
         self.event_counts = Counter()
@@ -186,13 +187,18 @@ class Detector:
         self.brute_force_alarms = OrderedDict()
         self.attack_types = Counter()
         self.rule_alerts = []
+        # Son analyze() çağrısında tetiklenen (yeni ya da tekrarlayan) kural uyarıları.
+        self.triggered_rules = []
         self._rule_alert_index = {}
         self._rule_windows = OrderedDict()
         # (servis, kaynak) -> son denemelerin zamana göre sıralı listesi.
         self._attempts = OrderedDict()
+        # IP -> ters DNS ve şüpheli SSH olaylarının zamana göre sıralı listeleri.
+        self._ssh_signals = OrderedDict()
 
     def analyze(self, log: Mapping[str, Any]) -> None:
         """Bir log kaydını sayaçlara ve tespit kurallarına aktarır."""
+        self.triggered_rules = []
         level, event = log.get("level"), log.get("event")
         if level:
             self.level_counts[level] += 1
@@ -205,11 +211,49 @@ class Detector:
         if attack_type:
             self.attack_types[attack_type] += repeat
         self._apply_additional_rules(log)
+        self._correlate_reverse_dns(log)
 
         # IP yoksa alan adı kullanılır; ikisi de yoksa denemeleri kime yazacağımız bilinmez.
         source = log.get("ip") or log.get("remote_host")
         if event in FAILED_EVENTS and source:
             self._record_failed_login(log["service"], source, log["timestamp"], repeat)
+
+    def _correlate_reverse_dns(self, log: Mapping[str, Any]) -> None:
+        """Ters DNS uyuşmazlığını, ancak aynı IP pencere içinde şüpheli SSH olayı da ürettiyse bildirir."""
+        event = log.get("event")
+        if event == "reverse_dns_mismatch":
+            kind, other = "dns", "auth"
+        elif event in SSH_SUSPICIOUS_EVENTS and log.get("service") in SSH_SERVICES:
+            kind, other = "auth", "dns"
+        else:
+            return
+        ip = normalize_ip(log.get("ip"))
+        timestamp = log.get("timestamp")
+        if ip is None or not isinstance(timestamp, datetime):
+            return
+        timestamp = _to_naive_utc(timestamp)
+        if ip not in self._ssh_signals:
+            if len(self._ssh_signals) >= self.state_limit:
+                self._ssh_signals.popitem(last=False)
+            self._ssh_signals[ip] = {"dns": [], "auth": []}
+        signals = self._ssh_signals[ip]
+        self._ssh_signals.move_to_end(ip)
+        insort(signals[kind], timestamp)
+        for records in signals.values():
+            del records[:bisect_left(records, timestamp - self.window)]
+            if len(records) > self.state_limit:
+                del records[:len(records) - self.state_limit]
+
+        # Satırlar sırasız gelebilir; bu yüzden pencereye iki yönde de bakılır.
+        related = signals[other]
+        nearby = bisect_right(related, timestamp + self.window) - bisect_left(related, timestamp - self.window)
+        if nearby:
+            self._emit_rule(
+                "ssh_reverse_dns", "ssh_reconnaissance", log, ip, nearby + 1,
+                f"Ters DNS uyuşmazlığı ve şüpheli SSH denemesi {int(self.window.total_seconds())} sn içinde "
+                "aynı IP'den geldi. DNS uyarısı tek başına sızma kanıtı değildir.",
+                "low", 25,
+            )
 
     def _record_failed_login(self, service: str, source: str, timestamp: datetime, repeat: int) -> None:
         """Kayan pencere: her denemede, o ana kadarki son 60 saniyenin denemelerini sayar."""
@@ -302,6 +346,7 @@ class Detector:
                 sep=" ", timespec="seconds"
             )
             alert["message"] = message
+        self.triggered_rules.append(alert)
 
     def _apply_additional_rules(self, log):
         timestamp = log.get("timestamp")
@@ -343,7 +388,29 @@ class Detector:
                     "medium", 60,
                 )
 
-        decoded_uri = unquote(uri)
+        # Tek bir 5xx olağan bir hatadır; yığılma hizmet sorununa işaret eder.
+        if event in {"http_internal_error", "http_unavailable"}:
+            records = self._window_records(
+                "http_5xx", target, timestamp, HTTP_SCAN_WINDOW, copies=repeat
+            )
+            if len(records) >= HTTP_SERVER_ERROR_THRESHOLD:
+                self._emit_rule(
+                    "http_5xx", "http_server_errors",
+                    {**log, "ip": None, "remote_host": target}, target, len(records),
+                    f"5 dakikada {len(records)} adet HTTP 5xx yanıtı", "medium", 45,
+                )
+
+        if event == "hdfs_warning" and source:
+            records = self._window_records(
+                "hdfs_warning", source, timestamp, HTTP_SCAN_WINDOW, copies=repeat
+            )
+            if len(records) >= HDFS_WARNING_THRESHOLD:
+                self._emit_rule(
+                    "hdfs_warning", "hdfs_exception", log, source, len(records),
+                    f"5 dakikada aynı düğümde {len(records)} blok aktarım hatası", "medium", 45,
+                )
+
+        decoded_uri = unquote_plus(uri)
         if event == "http_exploit_attempt" or (
             uri and WEB_ATTACK_PATTERN.search(decoded_uri)
         ):
@@ -363,11 +430,14 @@ class Detector:
                 log.get("destination_ip") or log.get("destination_host")
                 or log.get("remote_host") or "unknown destination"
             )
+            # Bilinmeyen hedef tek başına C2 kanıtı değildir; yalnızca zararlı itibar yüksek sayılır.
+            malicious = str(log.get("destination_reputation") or "").lower() == "malicious"
             self._emit_rule(
-                "process_network", "possible_command_and_control", log,
+                "process_network_malicious" if malicious else "process_network_unknown",
+                "possible_command_and_control", log,
                 (log.get("host"), process, destination), 1,
-                f"Bilinmeyen/zararlı hedefe süreç bağlantısı: {process} -> {destination}",
-                "high", 75,
+                f"{'Zararlı' if malicious else 'Bilinmeyen'} hedefe süreç bağlantısı: {process} -> {destination}",
+                "high" if malicious else "low", 75 if malicious else 25,
             )
 
         if event == "network_egress" and log.get("bytes_sent") is not None:
@@ -389,9 +459,18 @@ class Detector:
 
         if event in {"network_connection", "new_connection"} and source:
             records = self._window_records(
-                "connections", source, timestamp, CORRELATION_WINDOW, copies=repeat
+                "connections", source, timestamp, CORRELATION_WINDOW,
+                value=(
+                    str(log.get("destination_ip") or log.get("destination_host") or ""),
+                    str(log.get("destination_port") or ""),
+                ),
+                copies=repeat,
             )
-            if len(records) >= NETWORK_CONNECTION_THRESHOLD:
+            # Tek hedefe çok bağlantı tarama değildir. Hedef bilgisi hiç yoksa yalnızca sayıya bakılır.
+            targets = {value for _, value in records if any(value)}
+            if len(records) >= NETWORK_CONNECTION_THRESHOLD and (
+                not targets or len(targets) >= NETWORK_SCAN_TARGET_THRESHOLD
+            ):
                 self._emit_rule(
                     "connections", "network_scan", log, source, len(records),
                     f"1 dakikada {len(records)} yeni ağ bağlantısı",
@@ -452,9 +531,12 @@ class Detector:
             records = self._window_records(
                 "file_changes", key, timestamp, CORRELATION_WINDOW, copies=repeat
             )
-            if event == "file_encrypted" or len(records) >= FILE_CHANGE_THRESHOLD:
+            # Derleme ve yedekleme de çok dosya değiştirir; kritik düzey şifreleme olayı ister.
+            encrypted = event == "file_encrypted"
+            if encrypted or len(records) >= FILE_CHANGE_THRESHOLD:
                 self._emit_rule(
-                    "file_changes", "possible_ransomware", log, key, len(records),
+                    "file_encrypted" if encrypted else "file_changes",
+                    "possible_ransomware", log, key, len(records),
                     f"{process} sürecinde 1 dakikada {len(records)} dosya değişikliği",
-                    "critical", 90,
+                    "critical" if encrypted else "medium", 90 if encrypted else 50,
                 )

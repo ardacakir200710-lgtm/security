@@ -111,6 +111,84 @@ class TelemetryApiTests(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0]["alerts"][0]["type"], "credential_attack")
 
+    def _log_batch(self, log_type, lines):
+        return [{
+            "event_type": "log_line",
+            "agent_id": "agent-a",
+            "hostname": "test-host",
+            "os": "Linux",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "log_type": log_type,
+            "line": line,
+        } for line in lines]
+
+    def _ingest(self, events):
+        for start in range(0, len(events), 100):
+            response = self.client.post(
+                "/api/telemetry/ingest", json=events[start:start + 100], headers=self.headers,
+            )
+            self.assertEqual(response.status_code, 202, response.text)
+        return self.client.get("/api/telemetry/findings").json()["items"]
+
+    def test_live_brute_force_becomes_finding_and_notifies_panel(self):
+        line = "Dec 30 12:00:00 host sshd[1]: Failed password for demo from 203.0.113.10 port 22 ssh2"
+        with mock.patch.object(web_app.broker, "publish") as publish:
+            items = self._ingest(self._log_batch("ssh", [line] * 5))
+        publish.assert_called_once_with("telemetry_findings")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(
+            (items[0]["type"], items[0]["ip"], items[0]["source"], items[0]["count"], items[0]["live"]),
+            ("BRUTE_FORCE", "203.0.113.10", "OpenSSH", 5, True),
+        )
+        self.assertEqual((items[0]["severity"], items[0]["risk_score"]), ("high", 73))
+
+    def test_reverse_dns_warning_needs_ssh_correlation_in_live_stream(self):
+        prefix = "Dec 30 12:00:00 host sshd[1]: "
+        dns = prefix + (
+            "reverse mapping checking getaddrinfo for x.example.com [203.0.113.10] failed - POSSIBLE BREAK-IN ATTEMPT!"
+        )
+        self.assertEqual(self._ingest(self._log_batch("ssh", [dns])), [])
+        self.assertEqual(self.client.get("/api/telemetry/summary").json()["telemetry_alerts"], 0)
+
+        items = self._ingest(self._log_batch("ssh", [prefix + "Invalid user admin from 203.0.113.10", dns]))
+        recon, = [item for item in items if item["type"] == "ssh_reconnaissance"]
+        self.assertEqual((recon["severity"], recon["mitre"][0]["id"]), ("low", "T1595"))
+        self.assertEqual(self.client.get("/api/telemetry/summary").json()["telemetry_alerts"], 1)
+
+    def test_single_errors_and_loopback_connections_do_not_alert(self):
+        access = '192.0.2.21 - - [30/Dec/2026:12:00:00 +0000] "GET /x HTTP/1.1" {} 1 "-" "x"'
+        failed = "Dec 30 12:00:00 host sshd[1]: Failed password for bob from 203.0.113.10 port 22 ssh2"
+        network = [{
+            "event_type": "network", "agent_id": "agent-a", "hostname": "test-host", "os": "Linux",
+            "timestamp": datetime.now(timezone.utc).isoformat(), "protocol": "TCP",
+            "local_ip": "127.0.0.1", "local_port": 40000 + index, "remote_ip": "127.0.0.1",
+            "remote_port": 8080, "status": "ESTABLISHED", "pid": 1, "process_name": "agent",
+        } for index in range(40)]
+        lines = [access.format(status) for status in (401, 403, 500, 503)]
+        items = self._ingest(
+            self._log_batch("apache", lines) + self._log_batch("ssh", [failed]) + network
+        )
+        self.assertEqual(items, [])
+        self.assertEqual(self.client.get("/api/telemetry/summary").json()["telemetry_alerts"], 0)
+
+    def test_normal_lines_produce_no_finding_or_notification(self):
+        line = '192.0.2.21 - - [30/Dec/2026:12:00:00 +0000] "GET /health HTTP/1.1" 200 128 "-" "x"'
+        with mock.patch.object(web_app.broker, "publish") as publish:
+            self.assertEqual(self._ingest(self._log_batch("apache", [line])), [])
+        publish.assert_not_called()
+
+    def test_repeated_ddos_refreshes_existing_finding(self):
+        lines = list(generate_ddos_lines())
+        first = [item for item in self._ingest(self._log_batch("apache", lines))
+                 if item["type"] == "possible_ddos"]
+        self.assertEqual([(item["remote_host"], item["ip"]) for item in first], [("test-host", None)])
+        version = self.store.findings_version
+        second = [item for item in self._ingest(self._log_batch("apache", lines))
+                  if item["type"] == "possible_ddos"]
+        self.assertEqual(len(second), 1)
+        self.assertGreater(second[0]["count"], first[0]["count"])
+        self.assertGreater(self.store.findings_version, version)
+
     def test_network_batch_is_filtered_and_alerted(self):
         now = datetime.now(timezone.utc).isoformat()
         batch = [{

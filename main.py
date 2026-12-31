@@ -79,6 +79,9 @@ def start_log_simulator():
     parsed_interval = float(interval)
     if parsed_interval <= 0:
         raise ValueError("SENTINEL_SIMULATOR_INTERVAL sıfırdan büyük olmalıdır")
+    scenario = os.environ.get("SENTINEL_SIMULATOR_SCENARIO", "mixed").strip().lower()
+    if scenario not in {"normal", "mixed"}:
+        raise ValueError("SENTINEL_SIMULATOR_SCENARIO normal veya mixed olmalıdır")
     command = [
         sys.executable,
         "-m",
@@ -87,6 +90,8 @@ def start_log_simulator():
         str(LIVE_LOG_DIR),
         "--interval",
         str(parsed_interval),
+        "--scenario",
+        scenario,
     ]
     try:
         LiveLogSimulator(LIVE_LOG_DIR, parsed_interval).initialize()

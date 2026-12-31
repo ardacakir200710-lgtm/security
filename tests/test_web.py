@@ -2,6 +2,8 @@
 import asyncio
 import json
 import logging
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime
@@ -14,9 +16,12 @@ import config
 from detector import Detector
 import web.app as web_app
 from config import LOG_FILES
+from parser import parse_line
 from web.analysis import AnalysisRunner, build_security_report
 from web.bans import BanStore
 from web.events import EventBroker
+from web.ops import AuditStore
+from web.worker import WorkerAnalysisRunner, data_quality, train_feedback
 
 
 # Her teste silinecek bir geçici klasör verir ve beklenen hata loglarını susturur.
@@ -36,6 +41,10 @@ class ApiTests(TemporaryDirectoryTest):
         patcher = mock.patch.object(web_app, "ban_store", BanStore(self.directory / "bans.json"))
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Aynı şekilde gerçek data/audit.json dosyasına da yazılmaz.
+        audit_patcher = mock.patch.object(web_app, "audit_store", AuditStore(self.directory / "audit.json"))
+        audit_patcher.start()
+        self.addCleanup(audit_patcher.stop)
         self.client = TestClient(web_app.app, base_url="http://127.0.0.1")
 
     def test_ban_lifecycle(self):
@@ -161,7 +170,7 @@ class AnalysisTests(TemporaryDirectoryTest):
 
     def test_risk_score_controls_severity_instead_of_warning_level(self):
         log = {
-            "event": "http_unauthorized",
+            "event": "http_exploit_attempt",
             "service": "apache",
             "ip": "198.51.100.10",
             "remote_host": None,
@@ -174,7 +183,7 @@ class AnalysisTests(TemporaryDirectoryTest):
         detector = Detector()
         detector.analyze(log)
         report = build_security_report("Apache", [log], detector)
-        report = next(item for item in report if item["type"] == "http_unauthorized")
+        report = next(item for item in report if item["type"] == "http_exploit_attempt")
 
         self.assertEqual(report["risk_score"], 67)
         self.assertEqual(report["severity"], "high")
@@ -200,6 +209,22 @@ class AnalysisTests(TemporaryDirectoryTest):
         report = build_security_report("Apache", logs, detector)
         self.assertIn("credential_attack", {item["type"] for item in report})
 
+    def _ssh_report(self, *messages):
+        detector = Detector()
+        logs = [parse_line("ssh", f"Dec 10 10:00:{second:02} h sshd[1]: {message}")
+                for second, message in enumerate(messages)]
+        for log in logs:
+            detector.analyze(log)
+        return build_security_report("OpenSSH", logs, detector)
+
+    def test_mistyped_password_is_not_reported_and_pam_line_is_not_duplicated(self):
+        failed = "Failed password for bob from 1.2.3.4 port 22 ssh2"
+        pam = "pam_unix(sshd:auth): authentication failure; logname= rhost=1.2.3.4  user=bob"
+        self.assertEqual(self._ssh_report(pam, failed), [])
+        self.assertEqual([item["type"] for item in self._ssh_report(*[pam, failed] * 3)], ["failed_login"])
+        self.assertEqual([item["type"] for item in self._ssh_report(*[pam, failed] * 5)], ["BRUTE_FORCE"])
+        self.assertEqual([item["type"] for item in self._ssh_report(*[pam] * 3)], ["pam_authentication_failures"])
+
     def test_every_public_brute_force_ip_is_recommended(self):
         status, _ = self.run_analysis({title: LOG_FILES[title] for title in ("OpenSSH", "Linux")})
         for result in status["sources"].values():
@@ -217,6 +242,50 @@ class AnalysisTests(TemporaryDirectoryTest):
         status, events = self.run_analysis({"Yok": ("ssh", self.directory / "yok.log")})
         self.assertTrue(status["analysis_error"])
         self.assertEqual(events[-1], "analysis_error")
+
+
+class WorkerTests(TemporaryDirectoryTest):
+    def run_with(self, runner_class, log_files):
+        broker = RecordingBroker()
+        runner = runner_class(log_files, broker)
+        self.assertTrue(runner.try_start())
+        runner.run()
+        return runner.status(), broker.events
+
+    def test_worker_gives_same_results_and_events_as_in_process_analysis(self):
+        log_files = {"Apache": LOG_FILES["Apache"], "Yok": ("ssh", self.directory / "yok.log")}
+        expected_status, expected_events = self.run_with(AnalysisRunner, log_files)
+        status, events = self.run_with(WorkerAnalysisRunner, log_files)
+        # JSON'a çevirip karşılaştırmak demet/liste farkını yok sayar.
+        self.assertEqual(status, json.loads(json.dumps(expected_status)))
+        self.assertEqual(json.loads(json.dumps(events)), json.loads(json.dumps(expected_events)))
+
+    def test_worker_reports_fatal_error_and_can_run_again(self):
+        runner = WorkerAnalysisRunner({"Yok": ("ssh", self.directory / "yok.log")}, RecordingBroker())
+        for _ in range(2):
+            self.assertTrue(runner.try_start())
+            runner.run()
+            self.assertTrue(runner.status()["analysis_error"])
+            self.assertFalse(runner.status()["running"])
+
+    def test_crashed_worker_is_reported(self):
+        with mock.patch("web.worker.sys.executable", "/usr/bin/false"):
+            status, events = self.run_with(WorkerAnalysisRunner, {})
+        self.assertTrue(status["analysis_error"])
+        self.assertEqual(events[-1][0], "analysis_error")
+
+    def test_quality_and_feedback_jobs(self):
+        self.assertGreater(data_quality({"Apache": LOG_FILES["Apache"]})["quality"]["total"], 0)
+        items = [
+            {"label": label, "log_type": "ssh", "message": message}
+            for label, message in (("expected", "session opened"), ("unexpected", "failed password"))
+        ]
+        self.assertEqual(train_feedback(items)["ssh"]["samples"], 2)
+        self.assertEqual(train_feedback([]), {})
+
+    def test_server_does_not_load_ml_libraries(self):
+        code = "import sys, web.app; sys.exit(any(name in sys.modules for name in ('sklearn', 'scipy', 'numpy')))"
+        self.assertEqual(subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR).returncode, 0)
 
 
 class EventBrokerTests(unittest.IsolatedAsyncioTestCase):

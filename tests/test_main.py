@@ -82,6 +82,7 @@ class TelemetryAgentLifecycleTests(unittest.TestCase):
 
         self.assertIs(started, process)
         self.assertIn("agent.log_simulator", popen.call_args.args[0])
+        self.assertEqual(popen.call_args.args[0][-2:], ["--scenario", "mixed"])
         self.assertEqual(popen.call_args.kwargs["cwd"], main.BASE_DIR)
 
     @mock.patch("main.subprocess.Popen")

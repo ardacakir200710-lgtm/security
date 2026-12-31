@@ -2,14 +2,16 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from agent.log_simulator import (
     LiveLogSimulator,
     generate_ddos_lines,
+    generate_suspicious_lines,
 )
 from agent.telemetry_agent import LogTailer
 from config import SIMULATED_LOG_FILES
-from detector import detect_attack, is_suspicious
+from detector import Detector, detect_attack, is_suspicious
 from parser import parse_line
 
 
@@ -47,6 +49,32 @@ class LiveLogSimulatorTests(unittest.TestCase):
             f"198.51.100.{index}" for index in range(1, 11)
         })
         self.assertTrue(all("SentinelDDoSTest/1.0" in line for line in lines))
+
+    def test_suspicious_bursts_trigger_each_expected_detection(self):
+        found = set()
+        for index in range(4):
+            detector = Detector()
+            label, lines = generate_suspicious_lines(index)
+            for line in lines:
+                parsed = parse_line(SIMULATED_LOG_FILES[label][0], line)
+                self.assertIsNotNone(parsed, line)
+                detector.analyze(parsed)
+            found.update(alert["type"] for alert in detector.rule_alerts)
+            found.update("BRUTE_FORCE" for _ in detector.brute_force_alarms)
+        self.assertEqual(found, {"BRUTE_FORCE", "web_scanning", "web_exploit_attempt", "credential_attack"})
+
+    def test_only_mixed_mode_writes_suspicious_lines_from_the_first_cycle(self):
+        for mixed, expected in ((True, 1), (False, 0)):
+            with self.subTest(mixed=mixed), tempfile.TemporaryDirectory() as directory:
+                simulator = LiveLogSimulator(Path(directory), mixed=mixed)
+                # İkinci beklemede döngü durdurulur; yani tam bir döngü çalışır.
+                with (
+                    mock.patch("agent.log_simulator.time.sleep", side_effect=[None, KeyboardInterrupt]),
+                    mock.patch.object(simulator, "write_suspicious_burst") as burst,
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    simulator.run()
+                self.assertEqual(burst.call_count, expected)
 
     def test_simulator_requires_positive_interval(self):
         with tempfile.TemporaryDirectory() as directory:

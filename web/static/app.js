@@ -43,7 +43,7 @@ const ATTACK_LABELS = {
   forbidden_access: "Yasak erişim",
   failed_login: "Başarısız giriş",
   invalid_user: "Geçersiz kullanıcı",
-  possible_break_in: "Olası sızma girişimi",
+  ssh_reconnaissance: "Ters DNS uyuşmazlığı + şüpheli SSH denemesi",
   pam_authentication_failures: "PAM kimlik doğrulama hatası",
   hdfs_exception: "HDFS hatası",
   http_unauthorized: "Yetkisiz HTTP isteği",

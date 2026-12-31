@@ -265,6 +265,7 @@ main { min-width: 0; padding: 28px 30px 44px; }
 .panel-header h2 { margin: 0; font-size: 14px; font-weight: 750; }
 .panel-header p { margin: 3px 0 0; color: var(--muted); font-size: 10px; }
 .badge { padding: 5px 8px; color: var(--cyan); background: rgba(66, 197, 245, .1); border: 1px solid rgba(66, 197, 245, .22); border-radius: 99px; font-size: 9px; font-weight: 800; letter-spacing: .07em; }
+.live-badge { margin-left: 8px; }
 
 /* Log kaynağı kartları */
 .source-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 14px; }

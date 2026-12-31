@@ -2,11 +2,18 @@
 
 import argparse
 import math
+import random
 import time
 from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 
 from config import LIVE_LOG_DIR, SIMULATED_LOG_FILES
+
+# mixed senaryosunda iki şüpheli log arasında geçen en az ve en çok normal döngü sayısı.
+SUSPICIOUS_GAP_CYCLES = (2, 6)
+# generate_suspicious_lines için farklı saldırı türü ve kaynak IP üreten sıra numarası sayısı.
+SUSPICIOUS_VARIANTS = 20
 
 
 def generate_normal_lines(now=None):
@@ -68,12 +75,37 @@ def generate_ddos_lines(now=None):
             )
 
 
+def generate_suspicious_lines(burst_index, now=None):
+    """Sıra numarasına göre bir saldırı türü üretir; (kaynak adı, satırlar) döndürür."""
+    local_now = (now or datetime.now(timezone.utc)).astimezone()
+    syslog_time = local_now.strftime("%b %d %H:%M:%S")
+    http_time = local_now.strftime("%d/%b/%Y:%H:%M:%S %z")
+    # TEST-NET-3 adresleri belgeleme içindir; gerçek bir sisteme ait değildir.
+    source_ip = f"203.0.113.{burst_index % 20 + 1}"
+
+    def http(uri, status):
+        return f'{source_ip} - - [{http_time}] "GET {uri} HTTP/1.1" {status} 256 "-" "SentinelLab/1.0"'
+
+    bursts = (
+        ("OpenSSH", [
+            f"{syslog_time} sentinel-lab sshd[2200]: "
+            f"Failed password for root from {source_ip} port {40000 + attempt} ssh2"
+            for attempt in range(6)
+        ]),
+        ("Apache", [http(f"/hidden-{index}", 404) for index in range(20)]),
+        ("Apache", [http("/search?q=1%20union%20select%201", 200)]),
+        ("Apache", [http("/admin", 403) for _ in range(10)]),
+    )
+    return bursts[burst_index % len(bursts)]
+
+
 class LiveLogSimulator:
-    def __init__(self, output_dir=LIVE_LOG_DIR, interval=5.0):
+    def __init__(self, output_dir=LIVE_LOG_DIR, interval=5.0, mixed=False):
         if not math.isfinite(interval) or interval <= 0:
             raise ValueError("Simülatör aralığı sıfırdan büyük olmalıdır")
         self.output_dir = Path(output_dir)
         self.interval = interval
+        self.mixed = mixed
         self.paths = {
             label: self.output_dir / path.name
             for label, (_, path) in SIMULATED_LOG_FILES.items()
@@ -99,11 +131,22 @@ class LiveLogSimulator:
                 log_file.write(line + "\n")
         return path
 
+    def write_suspicious_burst(self, burst_index, now=None):
+        self.initialize()
+        label, lines = generate_suspicious_lines(burst_index, now)
+        with self.paths[label].open("a", encoding="utf-8") as log_file:
+            log_file.writelines(f"{line}\n" for line in lines)
+
     def run(self):
         self.initialize()
-        while True:
+        # İlk şüpheli log ilk döngüde yazılır; sonrakilerin türü ve zamanı rastgeledir.
+        next_burst = 1
+        for cycle in count(1):
             time.sleep(self.interval)
             self.write_cycle()
+            if self.mixed and cycle >= next_burst:
+                self.write_suspicious_burst(random.randrange(SUSPICIOUS_VARIANTS))
+                next_burst = cycle + random.randint(*SUSPICIOUS_GAP_CYCLES)
 
 
 def make_argument_parser():
@@ -113,16 +156,16 @@ def make_argument_parser():
     parser.add_argument("--once", action="store_true", help="Write one normal log cycle and exit")
     parser.add_argument(
         "--scenario",
-        choices=("normal", "ddos"),
+        choices=("normal", "mixed", "ddos"),
         default="normal",
-        help="ddos appends 600 safe synthetic HTTP records for alert testing",
+        help="mixed periodically adds suspicious lines; ddos appends 600 safe synthetic HTTP records",
     )
     return parser
 
 
 def main(argv=None):
     args = make_argument_parser().parse_args(argv)
-    simulator = LiveLogSimulator(args.output_dir, args.interval)
+    simulator = LiveLogSimulator(args.output_dir, args.interval, args.scenario == "mixed")
     if args.scenario == "ddos":
         path = simulator.write_ddos_scenario()
         print(f"600 sentetik HTTP erişim kaydı eklendi: {path}")

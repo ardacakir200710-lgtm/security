@@ -1,6 +1,7 @@
 """Ham log satırlarını ortak bir sözlük biçimine çevirir."""
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 
 from config import LOG_YEARS
@@ -22,7 +23,7 @@ from .regex_patterns import (
     REPEATED_PATTERN,
     RHOST_PATTERN,
     SSH_ACCEPTED_PATTERN,
-    SSH_BREAK_IN_PATTERN,
+    SSH_REVERSE_DNS_PATTERN,
     SSH_CLOSED_PATTERN,
     SSH_FAILED_PATTERN,
     SSH_INVALID_USER_PATTERN,
@@ -125,11 +126,14 @@ def _classify_ssh(message):
             # groupdict(), kalıptaki isimli parçaları {"username": ..., "source": ...} yapar.
             return event, level, match.groupdict()
 
-    match = SSH_BREAK_IN_PATTERN.match(message)
+    match = SSH_REVERSE_DNS_PATTERN.match(message)
     if match:
-        # Uyarının iki yazımı var; hangisi eşleştiyse IP o gruptan alınır.
-        source = match.group("reverse_source") or match.group("address_source").rstrip(",")
-        return "possible_break_in", "WARNING", {"source": source}
+        # Uyarının iki yazımı var; hangisi eşleştiyse IP o gruptan alınır. Tek başına
+        # yalnızca bozuk bir DNS kaydını gösterir, bu yüzden bilgi düzeyindedir.
+        return "reverse_dns_mismatch", "INFO", {
+            "source": normalize_ip(match.group("reverse_source") or match.group("address_source")),
+            "hostname": match.group("reverse_host") or match.group("address_host"),
+        }
 
     rhost = _group(RHOST_PATTERN, message, "source")
     if rhost and "authentication failure" in message.lower():
@@ -152,8 +156,12 @@ def parse_ssh(line, year=None):
     original_message = match.group("message")
     message, repeat = _unwrap_repeated(original_message)
     event, level, fields = _classify_ssh(message)
+    hostname = fields.pop("hostname", None)
     # **fields, sözlükteki source/username/port değerlerini ayrı parametreler olarak geçirir.
-    return _build_log("ssh", timestamp, level, event, original_message, repeat=repeat, **fields)
+    log = _build_log("ssh", timestamp, level, event, original_message, repeat=repeat, **fields)
+    if hostname:
+        log["hostname"] = hostname.lower()
+    return log
 
 
 # Mesaj içindeki ifadelere göre olay adını seçer. Sıra önemlidir: ilk uyan kural kazanır.
@@ -276,6 +284,24 @@ def _linux_source(message):
     )
 
 
+def _parse_sshd_signal(service, process, timestamp, original_message, message, repeat, component=None):
+    """auth.log/journald içindeki sshd satırlarından ters DNS ve geçersiz kullanıcı olaylarını ayırır."""
+    # OpenSSH 9.8 ve sonrası bu satırları "sshd-session" adıyla yazar.
+    if process not in ("sshd", "sshd-session"):
+        return None
+    event, level, fields = _classify_ssh(message)
+    if event not in ("reverse_dns_mismatch", "invalid_user"):
+        return None
+    hostname = fields.pop("hostname", None)
+    log = _build_log(
+        service, timestamp, level, event, original_message,
+        repeat=repeat, component=component, **fields,
+    )
+    if hostname:
+        log["hostname"] = hostname.lower()
+    return log
+
+
 def parse_linux(line, year=None):
     match = SYSLOG_PATTERN.match(line)
     if not match:
@@ -284,6 +310,10 @@ def parse_linux(line, year=None):
     process = match.group("process")
     original_message = match.group("message")
     message, repeat = _unwrap_repeated(original_message)
+
+    sshd_log = _parse_sshd_signal("linux", process, timestamp, original_message, message, repeat)
+    if sshd_log:
+        return sshd_log
 
     # Linux logunda da sshd satırları bulunabilir; onlar için SSH kalıpları kullanılır.
     ssh_match = SSH_FAILED_PATTERN.match(message) or SSH_ACCEPTED_PATTERN.match(message)
@@ -311,6 +341,11 @@ def parse_journal(line, year=None):
     process = match.group("process")
     original_message = match.group("message")
     message, repeat = _unwrap_repeated(original_message)
+    sshd_log = _parse_sshd_signal(
+        "journal", process, timestamp, original_message, message, repeat, component=process,
+    )
+    if sshd_log:
+        return sshd_log
     ssh_match = SSH_FAILED_PATTERN.match(message) or SSH_ACCEPTED_PATTERN.match(message)
     if ssh_match:
         event, level, fields = _classify_ssh(message)
@@ -334,8 +369,11 @@ def parse_journal(line, year=None):
 # HDFS mesajının olay adını seçer.
 def _hdfs_event(message, level):
     message_lower = message.lower()
-    if "got exception" in message_lower or level in ("ERROR", "FATAL"):
+    if level in ("ERROR", "FATAL"):
         return "hdfs_exception"
+    if "got exception" in message_lower:
+        # İstemci bağlantıyı erken kapatınca da yazılır; ancak yığılırsa uyarı üretir.
+        return "hdfs_warning"
     if "deleting block" in message_lower or "to delete" in message_lower:
         return "block_deleted"
     if "receiving block" in message_lower:
@@ -372,16 +410,17 @@ def parse_hdfs(line, year=None):
 # Windows mesajının olay adını seçer; özel durumlar genel olanlardan önce denenir.
 def _windows_event(message, level):
     message_lower = message.lower()
-    if "audit failure" in message_lower:
+    if any(marker in message_lower for marker in ("audit failure", "failed to log on", "logon failure")):
         return "windows_audit_failure"
     if "audit success" in message_lower:
         return "windows_audit_success"
     if "access denied" in message_lower or "permission denied" in message_lower:
         return "windows_access_denied"
+    # "error" kelimesi hata kodlarında ve "0 errors" gibi ifadelerde de geçer; düzey esas alınır.
+    if level in {"ERROR", "CRITICAL", "FATAL"}:
+        return "windows_error"
     if "failed" in message_lower or "failure" in message_lower:
         return "windows_failure"
-    if "error" in message_lower or level in {"ERROR", "CRITICAL"}:
-        return "windows_error"
     if "warning" in message_lower or level == "WARNING":
         return "windows_warning"
     if level == "INFO":
@@ -406,11 +445,18 @@ def parse_windows(line, year=None):
 ANDROID_LEVELS = {"V": "VERBOSE", "D": "DEBUG", "I": "INFO", "W": "WARNING", "E": "ERROR", "F": "FATAL"}
 
 
+# Tam kelime aranır; "anr" düz aranırsa "ScanRequested" gibi adların içinde de bulunur.
+ANDROID_CRASH_PATTERN = re.compile(r"\bcrash(?:ed|es|ing)?\b|\banr\b", re.IGNORECASE)
+ANDROID_DENIED_MARKERS = ("permission denied", "permission denial", "security exception", "securityexception")
+
+
 def _android_event(message, level):
     message_lower = message.lower()
     if "fatal exception" in message_lower or level == "FATAL":
         return "android_fatal"
-    if "crash" in message_lower or "anr" in message_lower or level == "ERROR":
+    if any(marker in message_lower for marker in ANDROID_DENIED_MARKERS):
+        return "android_access_denied"
+    if ANDROID_CRASH_PATTERN.search(message) or level == "ERROR":
         return "android_error"
     if level == "WARNING":
         return "android_warning"
@@ -438,10 +484,16 @@ def parse_android(line, year=None):
 
 def _bgl_event(message, level):
     message_lower = message.lower()
-    if level in ("FATAL", "SEVERE") or "fatal" in message_lower:
+    # Donanımın kendi düzelttiği hatalar olağandır ("... parity error corrected").
+    if level == "INFO" and "correct" in message_lower and "uncorrect" not in message_lower:
+        return "bgl_event"
+    if level in ("FATAL", "SEVERE") or ("fatal" in message_lower and level != "INFO"):
         return "bgl_fatal"
     if any(marker in message_lower for marker in ("parity", "machine check", "hardware error")):
         return "bgl_hardware_event"
+    # INFO satırlarındaki "exception"/"warning" kelimeleri sayaç raporlarında da geçer.
+    if level == "INFO":
+        return "bgl_event"
     if level == "ERROR" or "error" in message_lower or "exception" in message_lower:
         return "bgl_error"
     if level in ("WARN", "WARNING") or "warning" in message_lower:

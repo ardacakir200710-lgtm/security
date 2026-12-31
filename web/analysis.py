@@ -7,7 +7,6 @@ from threading import Lock
 
 from detector import FAILED_EVENTS, Detector, is_suspicious, mitre_for_event
 from ip_utils import is_public_ip
-from ml import LogAnomalyModel, ModelLoadError
 from parser import parse_line
 
 logger = logging.getLogger(__name__)
@@ -16,6 +15,8 @@ logger = logging.getLogger(__name__)
 # yanıtın gereksiz büyümesini önler.
 PROGRESS_STEP_PERCENT = 5
 MAX_ANOMALIES = 50
+# Brute-force alarmı yoksa bir adresin raporlanması için gereken toplam başarısız giriş.
+MIN_FAILED_LOGINS = 3
 MAX_BAN_RECOMMENDATIONS = 200
 SEVERITY_BY_LEVEL = {"CRITICAL": "critical", "FATAL": "critical", "ERROR": "high", "WARNING": "medium"}
 SOURCE_RELIABILITY = {"OpenSSH": 0.90, "Apache": 0.85, "Linux": 0.90, "HDFS": 0.80, "Windows": 0.95, "Android": 0.75, "BGL": 0.85}
@@ -30,6 +31,25 @@ def _severity_from_risk_score(risk_score):
     if risk_score >= 30:
         return "medium"
     return "low"
+
+
+def is_reportable(event_type, count, event_types, has_alarm):
+    """Yanlış yazılmış bir parola gibi tekil başarısız girişleri rapor dışında tutar."""
+    # sshd her "Failed password" için ayrıca bir PAM satırı yazar; ikisi tek denemedir.
+    if event_type == "pam_authentication_failures" and "failed_login" in event_types:
+        return False
+    if event_type in {"failed_login", "pam_authentication_failures"}:
+        return has_alarm or count >= MIN_FAILED_LOGINS or "invalid_user" in event_types
+    return True
+
+
+def score_finding(base_severity, count, source_title, distinct_events):
+    """Bir bulgunun risk puanını ve bu puana karşılık gelen önem düzeyini döndürür."""
+    repeat_score = min(25, count * 2)
+    source_score = round(SOURCE_RELIABILITY.get(source_title, 0.70) * 20)
+    ip_history_score = min(15, distinct_events * 5)
+    risk_score = min(100, SEVERITY_SCORE.get(base_severity, 10) + repeat_score + source_score + ip_history_score)
+    return risk_score, _severity_from_risk_score(risk_score)
 
 
 def _format_timestamp(timestamp):
@@ -71,18 +91,25 @@ def build_security_report(source_title, logs, detector):
         if log["timestamp"] > group["latest"]["timestamp"]:
             group["latest"] = log
 
+    reconnaissance_ips = {
+        alert["ip"] for alert in detector.rule_alerts if alert["type"] == "ssh_reconnaissance"
+    }
     report = []
     for (service, remote, event), group in grouped.items():
         latest = group["latest"]
         # Aynı adres için brute-force alarmı varsa satırın türü ve önemi yükseltilir.
         alarm = detector.brute_force_alarms.get((service, remote)) if event == "failed_login" else None
+        event_types = {key[2] for key in grouped if key[0] == service and key[1] == remote}
+        if remote in reconnaissance_ips:
+            event_types.add("ssh_reconnaissance")
+        if not is_reportable(event, group["count"], event_types, alarm is not None):
+            continue
         mitre = mitre_for_event(event)
         base_severity = alarm["severity"] if alarm else SEVERITY_BY_LEVEL.get(latest["level"], "medium")
-        repeat_score = min(25, group["count"] * 2)
-        source_score = round(SOURCE_RELIABILITY.get(source_title, 0.70) * 20)
-        ip_history_score = min(15, len({key[2] for key in grouped if key[1] == remote}) * 5)
-        risk_score = min(100, SEVERITY_SCORE.get(base_severity, 10) + repeat_score + source_score + ip_history_score)
-        severity = _severity_from_risk_score(risk_score)
+        risk_score, severity = score_finding(
+            base_severity, group["count"], source_title,
+            len(event_types),
+        )
         item = {
             "type": "BRUTE_FORCE" if alarm else event,
             "severity": severity,
@@ -125,7 +152,8 @@ def _build_anomalies(numbered_logs, predictions):
             "score": prediction["score"],
             "reason": prediction["reason"],
             "risk_level": prediction["risk_level"],
-            "ban_recommended": prediction["ban_recommended"],
+            # Nadir ama zararsız satırlar (ör. bağlantı kapanışı) ban nedeni değildir.
+            "ban_recommended": prediction["ban_recommended"] and is_suspicious(log["event"]),
         }
         for (line_number, log), prediction in zip(numbered_logs, predictions)
         if prediction["is_anomaly"]
@@ -213,6 +241,9 @@ class AnalysisRunner:
             self._broker.publish("analysis_complete")
 
     def _get_model(self, retrain):
+        # Ağır ML kütüphaneleri yalnızca analiz yapan süreçte yüklenir (bkz. web/worker.py).
+        from ml import LogAnomalyModel, ModelLoadError
+
         # Model bellekte yoksa ya da yeniden eğitim istendiyse yüklenir veya eğitilir.
         if self._model is None or retrain:
             model = LogAnomalyModel(self._model_path)

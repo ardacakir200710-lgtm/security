@@ -87,10 +87,14 @@ SSH_CLOSED_PATTERN = re.compile(
     r"(?P<source>\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]*:[0-9a-fA-F:.]*[0-9a-fA-F])(?=[:\s]|$)"
     r"(?: port (?P<port>\d+))?"
 )
-# Sunucu, IP'nin DNS kaydı tutarsız olduğunda bu uyarıyı yazar.
-SSH_BREAK_IN_PATTERN = re.compile(
-    r"^(?:reverse mapping checking getaddrinfo for \S+ \[(?P<reverse_source>[^\]]+)\]"
-    r"|Address (?P<address_source>\S+) maps to ).*POSSIBLE BREAK-IN ATTEMPT"
+# IP'nin ters ve ileri DNS kayıtları uyuşmadığında yazılır. Sondaki "POSSIBLE BREAK-IN
+# ATTEMPT!" yalnızca eski OpenSSH sürümlerinde vardır ve sızma kanıtı değildir.
+SSH_REVERSE_DNS_PATTERN = re.compile(
+    r"^(?:reverse mapping checking getaddrinfo for (?P<reverse_host>\S+)"
+    r"(?: \[(?P<reverse_source>[^\]]+)\])? failed\b"
+    r"|Address (?P<address_source>\S+) maps to (?P<address_host>\S+?),? "
+    r"but this does not map back to the address\b)",
+    re.IGNORECASE,
 )
 
 # --- Apache mesajları ---
