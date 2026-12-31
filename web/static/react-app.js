@@ -587,7 +587,9 @@
         h("span", null, "Sentinel SOC", h("small", null, "Security Operations"))),
       h("nav", null,
         h("p", { className: "nav-label" }, "Monitoring"),
-        navButtons.slice(0, 3),
+        navButtons[0],
+        navButtons[1],
+        navButtons[2],
         h("p", { className: "nav-label" }, "Operations"),
         navButtons.slice(3)),
       h("button", {

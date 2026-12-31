@@ -16,17 +16,5 @@
     "reason": "Öneri: Brute-force: 60 sn içinde 12 deneme • ML: olağandışı IP davranışı (%66)",
     "banned_at": "2026-12-30T11:36:31.215801+03:00",
     "status": "active"
-  },
-  "103.99.0.122": {
-    "ip": "103.99.0.122",
-    "reason": "SOC güvenlik raporu",
-    "banned_at": "2026-12-30T13:07:59.658677+03:00",
-    "status": "active"
-  },
-  "88.147.143.242": {
-    "ip": "88.147.143.242",
-    "reason": "SOC güvenlik raporu",
-    "banned_at": "2026-12-30T13:09:12.509750+03:00",
-    "status": "active"
   }
 }
