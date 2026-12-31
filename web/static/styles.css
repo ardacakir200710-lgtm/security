@@ -256,6 +256,10 @@ main { min-width: 0; padding: 28px 30px 44px; }
 
 /* Ortak panel kutuları ve etiketler */
 .dashboard-grid { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(300px, .8fr); gap: 16px; }
+.overview-live-meta { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 11px 14px 0; color: var(--muted); font-size: 10px; }
+.overview-live-log-table { min-width: 900px; }
+.overview-live-log-table td:last-child { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.overview-live-alert { color: var(--amber) !important; font-weight: 750; }
 .panel { overflow: hidden; border-radius: 14px; animation: rise .45s ease .12s both; }
 .panel-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; background: rgba(20, 36, 58, .58); border-bottom: 1px solid var(--border); }
 .panel-header h2 { margin: 0; font-size: 14px; font-weight: 750; }
@@ -548,6 +552,13 @@ tbody .empty-row:hover { background: none; }
 .telemetry-filters label:last-child { flex: 1; }
 .telemetry-filters label:last-child input { width: 100%; }
 .telemetry-network-table { min-width: 1050px; }
+.telemetry-log-table { min-width: 1000px; }
+.telemetry-log-table th:nth-child(1) { width: 15%; }
+.telemetry-log-table th:nth-child(2) { width: 25%; }
+.telemetry-log-table th:nth-child(3) { width: 10%; }
+.telemetry-log-table th:nth-child(4) { width: 15%; }
+.telemetry-log-table th:nth-child(5) { width: 9%; }
+.telemetry-log-table th:nth-child(6) { width: 26%; }
 .telemetry-agent-table { min-width: 700px; }
 .agent-status { display: inline-flex; padding: 4px 8px; border-radius: 99px; font-size: 10px; font-weight: 800; text-transform: uppercase; }
 .agent-status.online { color: var(--green); background: rgba(54,211,153,.12); }

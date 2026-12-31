@@ -5,7 +5,11 @@ import sys
 
 import uvicorn
 
-from config import BASE_DIR, HOST, LOG_FILES, PORT, TELEMETRY_API_KEY
+from agent.log_simulator import LiveLogSimulator
+from config import (
+    BASE_DIR, HOST, JOURNALCTL_ENABLED, LIVE_LOG_DIR, LIVE_LOG_FILES, LOG_MODE,
+    PORT, TELEMETRY_API_KEY,
+)
 from web.app import app, broker
 
 
@@ -44,16 +48,21 @@ def start_telemetry_agent():
         f"http://{agent_host}:{PORT}",
         "--network",
     ]
-    if LOG_FILES:
+    if LIVE_LOG_FILES:
         command.append("--log-tail")
-        for log_type, path in LOG_FILES.values():
+        for log_type, path in LIVE_LOG_FILES.values():
             command.extend(["--log-file", f"{log_type}={path}"])
+    if JOURNALCTL_ENABLED:
+        command.append("--journalctl")
 
     try:
+        agent_environment = os.environ.copy()
+        agent_environment["SENTINEL_TELEMETRY_API_KEY"] = TELEMETRY_API_KEY
         process = subprocess.Popen(
             command,
             cwd=BASE_DIR,
             stdin=subprocess.DEVNULL,
+            env=agent_environment,
         )
     except OSError as exc:
         print(f"Telemetri ajanı başlatılamadı: {exc}", file=sys.stderr)
@@ -63,7 +72,37 @@ def start_telemetry_agent():
     return process
 
 
-def stop_telemetry_agent(process):
+def start_log_simulator():
+    if LOG_MODE != "simulated":
+        return None
+    interval = os.environ.get("SENTINEL_SIMULATOR_INTERVAL", "5")
+    parsed_interval = float(interval)
+    if parsed_interval <= 0:
+        raise ValueError("SENTINEL_SIMULATOR_INTERVAL sıfırdan büyük olmalıdır")
+    command = [
+        sys.executable,
+        "-m",
+        "agent.log_simulator",
+        "--output-dir",
+        str(LIVE_LOG_DIR),
+        "--interval",
+        str(parsed_interval),
+    ]
+    try:
+        LiveLogSimulator(LIVE_LOG_DIR, parsed_interval).initialize()
+        process = subprocess.Popen(
+            command,
+            cwd=BASE_DIR,
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        print(f"Canlı log simülatörü başlatılamadı: {exc}", file=sys.stderr)
+        return None
+    print(f"Canlı log simülatörü başlatıldı (PID {process.pid}).")
+    return process
+
+
+def _stop_child_process(process):
     if process is None or process.poll() is not None:
         return
     try:
@@ -73,12 +112,29 @@ def stop_telemetry_agent(process):
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        process.kill()
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
         process.wait(timeout=5)
+
+
+def stop_telemetry_agent(process):
+    _stop_child_process(process)
+
+
+def stop_log_simulator(process):
+    _stop_child_process(process)
 
 
 # Bu blok yalnızca dosya doğrudan çalıştırılınca işler, import edilince işlemez.
 if __name__ == "__main__":
+    simulator_process = start_log_simulator()
+    if LOG_MODE == "system" and not LIVE_LOG_FILES and not JOURNALCTL_ENABLED:
+        print(
+            "Gerçek sistem logu bulunamadı; ajan yalnızca endpoint ağ metadatasını izleyecek.",
+            file=sys.stderr,
+        )
     agent_process = start_telemetry_agent()
     try:
         server = SentinelUvicornServer(uvicorn.Config(
@@ -89,4 +145,7 @@ if __name__ == "__main__":
         pass
     finally:
         broker.close()
-        stop_telemetry_agent(agent_process)
+        try:
+            stop_telemetry_agent(agent_process)
+        finally:
+            stop_log_simulator(simulator_process)

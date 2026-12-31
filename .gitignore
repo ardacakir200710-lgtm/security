@@ -4,3 +4,5 @@ __pycache__/
 # Çalışırken üretilen dosyalar
 data/models/
 data/bans.json.*
+/data/.telemetry_api_key
+/data/live-logs/

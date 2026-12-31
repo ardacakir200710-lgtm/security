@@ -76,7 +76,7 @@ async def ingest_telemetry(
     x_api_key: str = Header(default="", alias="X-API-Key"),
 ):
     if not TELEMETRY_API_KEY:
-        raise HTTPException(503, "Telemetry ingest is disabled: configure SENTINEL_TELEMETRY_API_KEY")
+        raise HTTPException(503, "Telemetry ingest is disabled: configure a local API key")
     if not hmac.compare_digest(
         x_api_key.encode("utf-8"), TELEMETRY_API_KEY.encode("utf-8")
     ):
@@ -110,17 +110,21 @@ def telemetry_summary():
 @app.get("/api/telemetry/events")
 def telemetry_events(
     agent_id: str = Query(None, max_length=128),
+    event_type: str = Query(None, max_length=20),
     protocol: str = Query(None, max_length=8),
     severity: str = Query(None, max_length=16),
     search: str = Query(None, max_length=200),
     limit: int = Query(200, ge=1, le=500),
 ):
+    if event_type and event_type not in {"network", "log_line"}:
+        raise HTTPException(422, "Geçersiz telemetri olay türü")
     if protocol and protocol.upper() not in {"TCP", "UDP"}:
         raise HTTPException(422, "protocol TCP veya UDP olmalıdır")
     if severity and severity.lower() not in {"low", "medium", "high", "critical"}:
         raise HTTPException(422, "Geçersiz severity filtresi")
     return telemetry_store.events(
         agent_id=agent_id,
+        event_type=event_type,
         protocol=protocol,
         severity=severity,
         search=search,

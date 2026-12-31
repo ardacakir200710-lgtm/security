@@ -3,6 +3,7 @@ import unittest
 from datetime import datetime, timedelta
 
 from detector import Detector, detect_attack
+from detector.rules import HTTP_RATE_THRESHOLD
 
 START = datetime(2026, 1, 1)
 KEY = ("ssh", "1.2.3.4")
@@ -53,7 +54,6 @@ class AttackDetectionTests(unittest.TestCase):
         cases = (
             ("ssh", "failed_login", "credential_attack"),
             ("apache", "forbidden_access", "unauthorized_access"),
-            ("linux", "sudo_command", "privilege_escalation"),
             ("hdfs", "hdfs_exception", "distributed_service_disruption"),
             ("windows", "windows_access_denied", "unauthorized_access"),
             ("android", "android_fatal", "application_disruption"),
@@ -64,6 +64,22 @@ class AttackDetectionTests(unittest.TestCase):
                 log = {"service": service, "event": event, "message": ""}
                 self.assertEqual(detect_attack(log), expected)
 
+    def test_normal_sudo_audit_event_is_not_classified_as_an_attack(self):
+        log = {
+            "service": "linux",
+            "event": "sudo_command",
+            "message": "demo : TTY=pts/0 ; COMMAND=/usr/bin/id",
+            "level": "INFO",
+            "timestamp": START,
+            "repeat": 1,
+        }
+        detector = Detector()
+
+        detector.analyze(log)
+
+        self.assertIsNone(detect_attack(log))
+        self.assertNotIn("privilege_escalation", detector.attack_types)
+
     def test_detector_counts_detected_attack_types(self):
         detector = Detector()
         detector.analyze({
@@ -71,6 +87,123 @@ class AttackDetectionTests(unittest.TestCase):
             "level": "FATAL", "timestamp": START, "repeat": 2,
         })
         self.assertEqual(detector.attack_types["application_disruption"], 2)
+
+    def test_distributed_http_burst_requires_volume_and_distinct_sources(self):
+        detector = Detector()
+        single_source_detector = Detector()
+
+        def send(target_detector, source):
+            target_detector.analyze({
+                "service": "apache",
+                "event": "http_request",
+                "ip": source,
+                "host": "web-server",
+                "timestamp": START,
+                "repeat": 1,
+            })
+
+        for source_index in range(1, 11):
+            for _ in range(59):
+                send(detector, f"198.51.100.{source_index}")
+
+        self.assertNotIn(
+            "possible_ddos", {alert["type"] for alert in detector.rule_alerts},
+        )
+
+        for source_index in range(1, 11):
+            send(detector, f"198.51.100.{source_index}")
+
+        alert = next(
+            alert for alert in detector.rule_alerts
+            if alert["type"] == "possible_ddos"
+        )
+        self.assertEqual(alert["count"], 600)
+        self.assertIsNone(alert["ip"])
+        self.assertEqual(alert["remote_host"], "web-server")
+        self.assertIn("10 farklı kaynaktan", alert["message"])
+        self.assertEqual(alert["mitre"][0]["id"], "T1499")
+
+        for source_index in range(1, 10):
+            for _ in range(67):
+                send(single_source_detector, f"203.0.113.{source_index}")
+        self.assertNotIn(
+            "possible_ddos",
+            {alert["type"] for alert in single_source_detector.rule_alerts},
+        )
+
+        incidental_source_detector = Detector()
+        for source_index in range(1, 10):
+            for _ in range(67):
+                send(incidental_source_detector, f"203.0.113.{source_index}")
+        send(incidental_source_detector, "203.0.113.10")
+        self.assertNotIn(
+            "possible_ddos",
+            {alert["type"] for alert in incidental_source_detector.rule_alerts},
+        )
+
+    def test_out_of_order_http_events_do_not_count_future_requests(self):
+        detector = Detector()
+        requests = [
+            {
+                "service": "apache",
+                "event": "http_request",
+                "ip": f"198.51.100.{source_index}",
+                "host": "web-server",
+                "timestamp": START + timedelta(seconds=second),
+                "repeat": 1,
+            }
+            for second in range(60)
+            for source_index in range(1, 11)
+        ]
+
+        for request in reversed(requests):
+            detector.analyze(request)
+
+        self.assertNotIn(
+            "possible_ddos", {alert["type"] for alert in detector.rule_alerts},
+        )
+
+        detector.analyze({
+            **requests[0],
+            "timestamp": START + timedelta(seconds=60),
+        })
+        self.assertIn(
+            "possible_ddos", {alert["type"] for alert in detector.rule_alerts},
+        )
+
+    def test_http_flood_counts_are_isolated_per_target_host(self):
+        detector = Detector()
+        for index in range(60):
+            for host in ("web-a", "web-b"):
+                detector.analyze({
+                    "service": "apache",
+                    "event": "http_request",
+                    "ip": "198.51.100.20",
+                    "host": host,
+                    "timestamp": START + timedelta(seconds=index),
+                    "repeat": 1,
+                })
+
+        self.assertNotIn(
+            "http_flood", {alert["type"] for alert in detector.rule_alerts},
+        )
+
+    def test_http_flood_does_not_combine_distinct_paths_from_one_client(self):
+        detector = Detector()
+        for index in range(HTTP_RATE_THRESHOLD):
+            detector.analyze({
+                "service": "apache",
+                "event": "http_request",
+                "ip": "198.51.100.20",
+                "host": "web-server",
+                "request_uri": f"/page/{index}",
+                "timestamp": START + timedelta(seconds=index // 2),
+                "repeat": 1,
+            })
+
+        self.assertNotIn(
+            "http_flood", {alert["type"] for alert in detector.rule_alerts},
+        )
 
     def test_additional_rules_cover_web_network_egress_and_file_activity(self):
         detector = Detector()

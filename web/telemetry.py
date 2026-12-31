@@ -2,6 +2,7 @@
 
 import json
 import threading
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -16,6 +17,7 @@ MAX_BATCH_SIZE = 100
 MAX_BODY_SIZE = 1024 * 1024
 MAX_EVENT_RECORDS = 5000
 MAX_ALERT_RECORDS = 1000
+MAX_SEEN_EVENT_IDS = 10000
 MAX_AGENTS = 250
 MAX_NETWORK_KEYS = 5000
 MAX_FIRED_KEYS = 2000
@@ -23,10 +25,9 @@ OFFLINE_AFTER = timedelta(seconds=45)
 NETWORK_WINDOW = timedelta(seconds=60)
 CONNECTION_BURST_THRESHOLD = 30
 FAILED_BURST_THRESHOLD = 10
-SENSITIVE_REMOTE_PORTS = frozenset({22, 23, 445, 3389, 5900, 5985, 5986})
 FAILED_STATUSES = frozenset({
     "failed", "error", "denied", "refused", "timeout", "blocked",
-    "syn_sent", "conn_refused", "unreachable",
+    "conn_refused", "unreachable",
 })
 LEVEL_SEVERITY = {
     "CRITICAL": "critical",
@@ -65,6 +66,18 @@ def _parse_timestamp(value: Any) -> datetime:
     return timestamp.astimezone(timezone.utc)
 
 
+def _event_search_text(item):
+    fields = (
+        "event_type", "agent_id", "hostname", "protocol", "local_ip",
+        "local_port", "remote_ip", "remote_port", "pid", "process_name",
+        "status", "event_name", "severity", "message", "line", "log_type",
+    )
+    parts = [str(item.get(field) or "") for field in fields]
+    for alert in item.get("alerts", ()):
+        parts.extend((str(alert.get("type") or ""), str(alert.get("message") or "")))
+    return " ".join(parts).casefold()
+
+
 def _port(value: Any, field: str):
     if value is None:
         return None
@@ -89,6 +102,8 @@ def _normalize_record(record: Any) -> dict:
         "os": _text(record.get("os"), "os", 80),
         "timestamp_dt": _parse_timestamp(record.get("timestamp")),
     }
+    if record.get("event_id") is not None:
+        normalized["event_id"] = _text(record["event_id"], "event_id", 128)
 
     if kind == "heartbeat":
         return normalized
@@ -141,9 +156,11 @@ class TelemetryStore:
         self._lock = threading.RLock()
         self._events = deque(maxlen=MAX_EVENT_RECORDS)
         self._alerts = deque(maxlen=MAX_ALERT_RECORDS)
+        self._event_ids = OrderedDict()
         self._agents = OrderedDict()
         self._detectors = OrderedDict()
         self._network_windows = OrderedDict()
+        self._network_event_sequence = 0
         self._fired_alerts = OrderedDict()
         self._total_events = 0
         self._total_alerts = 0
@@ -162,10 +179,26 @@ class TelemetryStore:
 
         normalized = [_normalize_record(record) for record in records]
         alert_count = 0
+        accepted = 0
         with self._lock:
             for record in normalized:
+                event_id = record.get("event_id")
+                event_key = (record["agent_id"], event_id)
+                if event_id and record["event_type"] != "heartbeat":
+                    if event_key in self._event_ids:
+                        self._event_ids.move_to_end(event_key)
+                        continue
                 alert_count += self._ingest_one(record)
-        return {"accepted": len(normalized), "alerts": alert_count}
+                accepted += 1
+                if event_id and record["event_type"] != "heartbeat":
+                    if len(self._event_ids) >= MAX_SEEN_EVENT_IDS:
+                        self._event_ids.popitem(last=False)
+                    self._event_ids[event_key] = None
+        return {
+            "accepted": accepted,
+            "duplicates": len(normalized) - accepted,
+            "alerts": alert_count,
+        }
 
     def _touch_agent(self, record, now):
         agent_id = record["agent_id"]
@@ -189,7 +222,7 @@ class TelemetryStore:
         self._agents.move_to_end(agent_id)
         detector = self._detectors.get(agent_id)
         if detector is None:
-            detector = Detector(state_limit=512)
+            detector = Detector(state_limit=1024)
             self._detectors[agent_id] = detector
         self._detectors.move_to_end(agent_id)
         return agent, detector
@@ -314,43 +347,50 @@ class TelemetryStore:
         return alert
 
     def _network_rules(self, record, entry, timestamp):
-        remote_port = record["remote_port"]
         process = record["process_name"] or "unknown"
         common_key = (
             record["agent_id"], record["pid"], process,
             record["remote_ip"], record["protocol"],
         )
+        connection_key = (
+            record["local_ip"], record["local_port"],
+            record["remote_ip"], record["remote_port"], record["protocol"],
+        )
         new_alerts = []
         minute_bucket = int(timestamp.timestamp()) // 60
-
-        if remote_port in SENSITIVE_REMOTE_PORTS:
-            new_alert = self._deduplicated_network_alert(
-                ("sensitive_port", common_key, remote_port, minute_bucket),
-                record, timestamp, "sensitive_port_connection", "medium",
-                f"Connection to sensitive remote port {remote_port}",
-            )
-            if new_alert:
-                new_alerts.append(new_alert)
 
         if common_key not in self._network_windows:
             if len(self._network_windows) >= MAX_NETWORK_KEYS:
                 self._network_windows.popitem(last=False)
-            self._network_windows[common_key] = deque(maxlen=500)
+            self._network_windows[common_key] = []
         window = self._network_windows[common_key]
         self._network_windows.move_to_end(common_key)
-        window.append((timestamp, record["status"]))
-        while window and timestamp - window[0][0] > NETWORK_WINDOW:
-            window.popleft()
+        if record["status"] != "closed":
+            self._network_event_sequence += 1
+            event = (
+                timestamp, self._network_event_sequence,
+                connection_key, record["status"],
+            )
+            window.insert(bisect_right(window, event), event)
+        cutoff = timestamp - NETWORK_WINDOW
+        first_in_window = bisect_left(window, (cutoff, -1))
+        del window[:first_in_window]
+        if len(window) > 500:
+            del window[:len(window) - 500]
+        active_window = [event for event in window if event[0] <= timestamp]
 
-        if len(window) >= CONNECTION_BURST_THRESHOLD:
+        connection_count = len({key for _, _, key, _ in active_window})
+        if connection_count >= CONNECTION_BURST_THRESHOLD:
             new_alert = self._deduplicated_network_alert(
                 ("connection_burst", common_key, minute_bucket),
                 record, timestamp, "connection_burst", "high",
-                f"{len(window)} connections for the same process and remote IP in 60 seconds",
+                f"{connection_count} connections for the same process and remote IP in 60 seconds",
             )
             if new_alert:
                 new_alerts.append(new_alert)
-        failed_count = sum(status in FAILED_STATUSES for _, status in window)
+        failed_count = len({
+            key for _, _, key, status in active_window if status in FAILED_STATUSES
+        })
         if failed_count >= FAILED_BURST_THRESHOLD:
             new_alert = self._deduplicated_network_alert(
                 ("failed_burst", common_key, minute_bucket),
@@ -391,16 +431,20 @@ class TelemetryStore:
                 "last_updated": self._last_updated,
             }
 
-    def events(self, *, agent_id=None, protocol=None, severity=None, search=None, limit=200):
+    def events(
+        self, *, agent_id=None, event_type=None, protocol=None,
+        severity=None, search=None, limit=200,
+    ):
         with self._lock:
             items = list(self._events)
         search_value = (search or "").casefold()
         filtered = [
             item for item in reversed(items)
             if (not agent_id or item["agent_id"] == agent_id)
+            and (not event_type or item["event_type"] == event_type)
             and (not protocol or item.get("protocol") == protocol.upper())
             and (not severity or item["severity"] == severity.lower())
-            and (not search_value or search_value in json.dumps(item, ensure_ascii=False).casefold())
+            and (not search_value or search_value in _event_search_text(item))
         ]
         return {"count": len(filtered), "items": filtered[:limit]}
 

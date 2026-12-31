@@ -120,6 +120,28 @@ class LinuxTests(unittest.TestCase):
         log = parse_line("linux", LINUX + "sudo: bob : TTY=pts/0 ; USER=root ; COMMAND=/bin/sh")
         self.assertEqual((log["event"], log["username"]), ("sudo_command", "bob"))
 
+    def test_auth_log_uses_current_year_instead_of_sample_log_year(self):
+        log = parse_line(
+            "auth",
+            "Dec 31 14:00:00 host sshd[100]: "
+            "Accepted publickey for demo from 192.0.2.10 port 54321 ssh2",
+        )
+        self.assertEqual((log["service"], log["event"], log["ip"]), (
+            "linux", "authentication_success", "192.0.2.10",
+        ))
+        self.assertEqual(log["timestamp"].year, datetime.now().year)
+
+    def test_journalctl_short_iso_authentication_failure(self):
+        log = parse_line(
+            "journal",
+            "2026-12-31T14:00:00.123456+03:00 host sshd[100]: "
+            "Failed password for demo from 198.51.100.10 port 54321 ssh2",
+        )
+        self.assertEqual(
+            (log["service"], log["event"], log["ip"], log["component"]),
+            ("journal", "failed_login", "198.51.100.10", "sshd"),
+        )
+
 
 class OtherSourceTests(unittest.TestCase):
     def test_windows_version_is_not_ip(self):
@@ -143,7 +165,7 @@ class AndroidAndBglTests(unittest.TestCase):
         log = parse_line("android", "03-17 16:13:38.811  1702  2395 E WindowManager: fatal exception")
         self.assertEqual(
             (log["service"], log["timestamp"], log["level"], log["event"], log["component"]),
-            ("android", datetime(log["timestamp"].year, 3, 17, 16, 13, 38, 811000), "ERROR", "android_error", "WindowManager"),
+            ("android", datetime(log["timestamp"].year, 3, 17, 16, 13, 38, 811000), "ERROR", "android_fatal", "WindowManager"),
         )
 
     def test_bgl(self):

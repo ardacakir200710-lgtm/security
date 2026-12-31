@@ -11,6 +11,13 @@ SYSLOG_PATTERN = re.compile(
     r"^(?P<timestamp>[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+"
     r"(?P<host>\S+)\s+(?P<process>[^\s:\[]+)(?:\[(?P<pid>\d+)\])?:\s+(?P<message>.*)$"
 )
+# journalctl --output=short-iso-precise
+JOURNAL_PATTERN = re.compile(
+    r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"
+    r"(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\s+"
+    r"(?P<host>\S+)\s+(?P<process>[^\s:\[]+)"
+    r"(?:\[(?P<pid>\d+)\])?:\s+(?P<message>.*)$"
+)
 # Apache 2.2 "[error]", Apache 2.4 ise "[core:error]" yazar.
 APACHE_PATTERN = re.compile(
     r"^\[(?P<timestamp>[^\]]+)\]\s+\[(?:(?P<module>\w*):)?(?P<level>\w+)\]\s+(?P<message>.*)$"

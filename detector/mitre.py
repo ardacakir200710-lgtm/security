@@ -26,6 +26,7 @@ MITRE_BY_EVENT = {
     "possible_data_exfiltration": [("T1041", "Exfiltration Over C2 Channel", "Exfiltration")],
     "network_scan": [("T1046", "Network Service Discovery", "Discovery")],
     "http_flood": [("T1499", "Endpoint Denial of Service", "Impact")],
+    "possible_ddos": [("T1499", "Endpoint Denial of Service", "Impact")],
     "possible_ransomware": [("T1486", "Data Encrypted for Impact", "Impact")],
 }
 

@@ -17,6 +17,7 @@ from .regex_patterns import (
     HTTP_STATUS_PATTERN,
     IPV4_PATTERN,
     IPV4_WITH_PORT_PATTERN,
+    JOURNAL_PATTERN,
     PAM_USER_PATTERN,
     REPEATED_PATTERN,
     RHOST_PATTERN,
@@ -300,6 +301,36 @@ def parse_linux(line, year=None):
     return _build_log("linux", timestamp, level, event, original_message, repeat=repeat, **fields)
 
 
+def parse_journal(line, year=None):
+    match = JOURNAL_PATTERN.match(line)
+    if not match:
+        return None
+    timestamp = datetime.fromisoformat(
+        match.group("timestamp").replace("Z", "+00:00")
+    ).astimezone(timezone.utc).replace(tzinfo=None)
+    process = match.group("process")
+    original_message = match.group("message")
+    message, repeat = _unwrap_repeated(original_message)
+    ssh_match = SSH_FAILED_PATTERN.match(message) or SSH_ACCEPTED_PATTERN.match(message)
+    if ssh_match:
+        event, level, fields = _classify_ssh(message)
+    else:
+        fields = {
+            "source": _linux_source(message),
+            "username": _group(PAM_USER_PATTERN, message, "username"),
+        }
+        event = _linux_event(process, message)
+        level = (
+            "WARNING"
+            if event in ("authentication_failure", "pam_authentication_failures")
+            else "INFO"
+        )
+    return _build_log(
+        "journal", timestamp, level, event, original_message,
+        repeat=repeat, component=process, **fields,
+    )
+
+
 # HDFS mesajının olay adını seçer.
 def _hdfs_event(message, level):
     message_lower = message.lower()
@@ -409,12 +440,12 @@ def _bgl_event(message, level):
     message_lower = message.lower()
     if level in ("FATAL", "SEVERE") or "fatal" in message_lower:
         return "bgl_fatal"
+    if any(marker in message_lower for marker in ("parity", "machine check", "hardware error")):
+        return "bgl_hardware_event"
     if level == "ERROR" or "error" in message_lower or "exception" in message_lower:
         return "bgl_error"
     if level in ("WARN", "WARNING") or "warning" in message_lower:
         return "bgl_warning"
-    if "core" in message_lower or "parity" in message_lower:
-        return "bgl_hardware_event"
     return "bgl_event"
 
 
@@ -463,6 +494,8 @@ PARSERS = {
     "ssh": parse_ssh,
     "apache": parse_apache,
     "linux": parse_linux,
+    "auth": parse_linux,
+    "journal": parse_journal,
     "hdfs": parse_hdfs,
     "windows": parse_windows,
     "android": parse_android,

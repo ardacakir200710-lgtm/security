@@ -1,7 +1,7 @@
 """Ayrıştırılmış log kayıtları üzerinde çalışan kural tabanlı tespitler."""
 
 from bisect import bisect_left, bisect_right, insort
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Mapping, Optional
@@ -14,6 +14,9 @@ HTTP_AUTH_THRESHOLD = 10
 HTTP_SCAN_THRESHOLD = 20
 HTTP_SCAN_WINDOW = timedelta(minutes=5)
 HTTP_RATE_THRESHOLD = 120
+HTTP_DDOS_THRESHOLD = 600
+HTTP_DDOS_SOURCE_THRESHOLD = 10
+HTTP_DDOS_MIN_SOURCE_REQUESTS = 10
 NETWORK_CONNECTION_THRESHOLD = 100
 FILE_CHANGE_THRESHOLD = 30
 LARGE_EGRESS_BYTES = 100 * 1024 * 1024
@@ -52,6 +55,7 @@ ALERT_EVENTS = frozenset({
     "windows_audit_failure",
     "http_exploit_attempt",
     "http_flood",
+    "possible_ddos",
     "network_scan",
     "possible_command_and_control",
     "possible_data_exfiltration",
@@ -91,8 +95,6 @@ def detect_linux_attack(log: Mapping[str, Any]) -> Optional[str]:
         return "reconnaissance"
     if event in {"process_crash", "out_of_memory"}:
         return "availability_attack"
-    if event == "sudo_command":
-        return "privilege_escalation"
     return None
 
 
@@ -141,6 +143,8 @@ ATTACK_DETECTORS = {
     "ssh": detect_ssh_attack,
     "apache": detect_apache_attack,
     "linux": detect_linux_attack,
+    "auth": detect_linux_attack,
+    "journal": detect_linux_attack,
     "hdfs": detect_hdfs_attack,
     "windows": detect_windows_attack,
     "android": detect_android_attack,
@@ -254,15 +258,17 @@ class Detector:
         records = self._rule_windows[state_key]
         self._rule_windows.move_to_end(state_key)
         timestamp = _to_naive_utc(timestamp)
-        for _ in range(min(self.state_limit, max(1, copies))):
-            position = bisect_left([item[0] for item in records], timestamp)
-            records.insert(position, (timestamp, value))
+        record = (timestamp, value)
+        position = bisect_right(records, record)
+        records[position:position] = [record] * min(
+            self.state_limit, max(1, copies),
+        )
         if len(records) > self.state_limit:
             del records[:len(records) - self.state_limit]
         cutoff = timestamp - window
-        while records and records[0][0] < cutoff:
-            records.pop(0)
-        return records
+        first_in_window = bisect_left(records, (cutoff,))
+        del records[:first_in_window]
+        return [record for record in records if record[0] <= timestamp]
 
     def _emit_rule(self, rule, attack_type, log, key, count, message, severity, score):
         alert_key = (rule, key)
@@ -295,6 +301,7 @@ class Detector:
             alert["timestamp"] = _to_naive_utc(log["timestamp"]).isoformat(
                 sep=" ", timespec="seconds"
             )
+            alert["message"] = message
 
     def _apply_additional_rules(self, log):
         timestamp = log.get("timestamp")
@@ -304,6 +311,10 @@ class Detector:
         event = str(log.get("event") or "")
         source = log.get("ip") or log.get("remote_host")
         uri = str(log.get("request_uri") or "")
+        target = (
+            log.get("host") or log.get("source_title")
+            or log.get("service") or "unknown target"
+        )
         try:
             repeat = max(1, int(log.get("repeat") or 1))
         except (TypeError, ValueError):
@@ -311,7 +322,7 @@ class Detector:
 
         if event in {"http_unauthorized", "forbidden_access"} and source:
             records = self._window_records(
-                "http_auth", source, timestamp, HTTP_SCAN_WINDOW, copies=repeat
+                "http_auth", (target, source), timestamp, HTTP_SCAN_WINDOW, copies=repeat
             )
             if len(records) >= HTTP_AUTH_THRESHOLD:
                 self._emit_rule(
@@ -322,7 +333,7 @@ class Detector:
 
         if event == "http_not_found" and source and uri:
             records = self._window_records(
-                "http_404", source, timestamp, HTTP_SCAN_WINDOW, uri
+                "http_404", (target, source), timestamp, HTTP_SCAN_WINDOW, uri
             )
             paths = {value for _, value in records}
             if len(paths) >= HTTP_SCAN_THRESHOLD:
@@ -387,10 +398,15 @@ class Detector:
                     "medium", 65,
                 )
 
-        if event.startswith("http_") or event in {"forbidden_access", "http_request"}:
+        if event in {
+            "http_request", "http_not_found", "http_unauthorized",
+            "forbidden_access", "http_internal_error", "http_unavailable",
+        }:
             if source:
+                rate_key = (target, source, uri or event)
                 records = self._window_records(
-                    "http_rate", source, timestamp, CORRELATION_WINDOW, copies=repeat
+                    "http_rate", rate_key, timestamp, CORRELATION_WINDOW,
+                    copies=repeat,
                 )
                 if len(records) >= HTTP_RATE_THRESHOLD:
                     self._emit_rule(
@@ -398,6 +414,36 @@ class Detector:
                         f"1 dakikada {len(records)} HTTP isteği",
                         "high", 75,
                     )
+                ddos_records = self._window_records(
+                    "http_ddos", target, timestamp, CORRELATION_WINDOW,
+                    value=source, copies=repeat,
+                )
+                if len(ddos_records) >= HTTP_DDOS_THRESHOLD:
+                    alert_key = ("http_ddos", target)
+                    existing_alert = self._rule_alert_index.get(alert_key)
+                    if existing_alert is not None:
+                        source_count = None
+                        message = existing_alert["message"]
+                    else:
+                        requests_by_source = Counter(
+                            address for _, address in ddos_records
+                        )
+                        source_count = sum(
+                            count >= HTTP_DDOS_MIN_SOURCE_REQUESTS
+                            for count in requests_by_source.values()
+                        )
+                        message = (
+                            f"1 dakikada {len(ddos_records)} HTTP isteği "
+                            f"{source_count} farklı kaynaktan {target} hedefine geldi"
+                        )
+                    if source_count is None or source_count >= HTTP_DDOS_SOURCE_THRESHOLD:
+                        alert_log = dict(log)
+                        alert_log["ip"] = None
+                        alert_log["remote_host"] = target
+                        self._emit_rule(
+                            "http_ddos", "possible_ddos", alert_log, target,
+                            len(ddos_records), message, "high", 85,
+                        )
 
         if event in {"file_change", "file_rename", "file_encrypted"}:
             host = log.get("host") or source or "unknown host"

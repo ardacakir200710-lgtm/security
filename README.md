@@ -54,7 +54,9 @@ güvenilir kaynak loglarından model bellekte eğitilir.
 
 ## Sık kullanılanlar
 
-- **Testler:** `pip install -r requirements-dev.txt`, ardından `python -m unittest`
+- **Testler:** `pip install -r requirements-dev.txt`, ardından `python -m unittest`.
+  Canlı log entegrasyon testleri gerçek servis veya ağ kullanmadan
+  `agent.log_simulator` tarafından üretilen biçimleri kullanır.
 - **Modeli yeniden eğitme:** `python -m ml` (sonra sunucuyu yeniden başlatın) veya
   `POST /api/analyze?retrain=true`. Log dosyaları ya da ayrıştırıcı değişince gerekir.
 - **Human-feedback eğitimi:** `POST /api/model/feedback-retrain`
@@ -77,11 +79,13 @@ Kural bulguları listede önce gelir. İç ağ adresleri ve alan adları öneril
 
 ## Ek saldırı kuralları ve telemetri
 
-Analiz mevcut log dosyalarını okur; canlı log kuyruğu/ajanı kurmaz. Yeni bir dosyayı
-okutmak için `config.py` içindeki `LOG_FILES` sözlüğüne, var olan parser türlerinden
-birini kullanarak kaynak ekleyin. Apache erişim logları `apache` parser'ıyla okunur.
-Diğer sistemlerden gelen kayıtlar aşağıdaki ortak JSON Lines biçimine dönüştürülüp
-dosyaya yazılabilir; her satır bağımsız bir JSON nesnesi olmalıdır:
+Statik analiz `LOG_FILES` içindeki dosyalardan ayrı çalışır. Canlı Telemetri sekmesi
+ajanın takip ettiği eklenen satırları ve endpoint bağlantı metadatasını gösterir.
+Geliştirme/test varsayılanında `python main.py`, sentetik sunucu log üreticisini ve
+ajanı otomatik başlatır. Üretici gerçek protokollere benzeyen zararsız loglar yazar;
+gerçek ağ saldırısı veya sisteme giriş denemesi yapmaz.
+
+Ek saldırı kuralları:
 
 ```json
 {"timestamp":"2026-12-30T12:00:00Z","service":"linux","event":"network_egress","host":"server-1","bytes_sent":1048576}
@@ -92,7 +96,7 @@ girdisindeki parser türü `linux` veya `apache` gibi mevcut bir tür olabilir; 
 içindeki `service` gerçek kaynağı tanımlar. Kural uyarıları `security_report` ve
 `attack_types` içinde görünür.
 
-Eklenen sekiz kural:
+Eklenen dokuz kural:
 
 1. **HTTP kimlik denemeleri:** Aynı kaynak IP'den 5 dakikada en az 10 adet 401/403.
 2. **Web taraması:** Aynı IP'den 5 dakikada en az 20 farklı 404 URI.
@@ -106,6 +110,11 @@ Eklenen sekiz kural:
 7. **Olası HTTP flood:** Aynı IP'den 1 dakikada en az 120 HTTP isteği.
 8. **Olası ransomware davranışı:** Host/süreç başına 1 dakikada 30 dosya
    değişikliği; `file_encrypted` olayı tek başına uyarı üretir.
+9. **Dağıtık HTTP flood göstergesi:** Aynı hosta 1 dakikada en az 600 HTTP
+   isteğinin en az 10 farklı kaynak IP'den gelmesi ve bu kaynakların her birinin
+   en az 10 istek üretmesi `possible_ddos` uyarısı üretir. Bu eşik bir sezgisel
+   göstergedir; gerçek access loglarıyla beslenmeli ve normal trafik düzeyine göre
+   ayarlanmalıdır.
 
 Bu uyarılar şüpheli davranış göstergesidir, tek başına saldırı kanıtı değildir.
 Yüksek trafik, dışa aktarılan veri ve dosya değişikliği eşiklerini normal iş
@@ -118,31 +127,31 @@ yüküne göre kalibre edin. Örnek normalleştirilmiş kayıtlar:
 {"timestamp":"2026-12-30T12:00:00Z","service":"waf","event":"http_exploit_attempt","ip":"198.51.100.8","message":"WAF blocked request"}
 ```
 
-### Önerilen kaynakları edinme ve bağlama
+### Gerçek sistem loglarını bağlama
 
 - **Linux `auth.log` / `secure`:** SSH ve sudo kimlik olaylarıdır. Debian/Ubuntu
   çoğunlukla `/var/log/auth.log`, RHEL türevleri `/var/log/secure` kullanır.
-  Başarısız/başarılı SSH girişlerini ve sudo işlemlerini görmeye yarar. Proje
-  SSH/syslog satırlarını zaten ayrıştırır. Dosya yoksa dağıtımın rsyslog veya
-  eşdeğer syslog servisini etkinleştirin; dosya erişimini kısıtlayın.
+  Başarısız/başarılı SSH girişlerini ve sudo işlemlerini görmeye yarar. `auth`
+  parser'ı yıl içermeyen syslog zamanını güncel tarihe göre yorumlar. Dosya yoksa
+  dağıtımın rsyslog veya eşdeğer syslog servisini etkinleştirin; dosya erişimini
+  kısıtlayın.
 - **`journalctl`:** systemd journal kayıtlarını okuyan komuttur. Yeni Linux
   kurulumlarında SSH kaydı journald'da olabilir ve düz `auth.log` bulunmayabilir.
-  `journalctl -u ssh --since today` (bazı dağıtımlarda `sshd`) ile kontrol edin;
-  `journalctl -u ssh -f` canlı izler. Çıktıyı dosyaya alıp `LOG_FILES`'a
-  ekleyebilirsiniz; uygulama journal'ı kendisi takip etmez. Panele gereksiz
-  yönetici yetkisi vermeyin.
+  `SENTINEL_LOG_MODE=system` altında uygun bir auth dosyası yoksa Linux'ta ajan
+  `journalctl --follow --lines=0 --output=short-iso-precise` ile yeni kayıtları
+  izler. `journal` parser'ı bu biçimi destekler. Ajanı gereksiz yönetici yetkisiyle
+  çalıştırmayın.
 - **Apache/Nginx access log:** Her HTTP isteğinin istemci IP'si, URI, metodu,
   status code ve yanıt baytlarını kaydeder. Bu sürüm Apache combined biçimini
-  ayrıştırır. Apache'de `CustomLog ... combined`, Nginx'te `access_log ... combined`
-  benzeri biçimi etkinleştirip dosyayı ayrıca `LOG_FILES`'a ekleyin. Örnek:
+  ayrıştırır. `SENTINEL_LOG_MODE=system`, yaygın Apache/Nginx erişim logu yollarını
+  otomatik arar ve varsayılan olarak ilk bulunan web logunu seçer; proxy arkasında
+  aynı isteğin iki kez sayılmasını önler. Başka yol kullanılıyorsa
+  `SENTINEL_APACHE_ACCESS_LOG` veya `SENTINEL_NGINX_ACCESS_LOG` ayarlayın. Örnek:
   `198.51.100.8 - - [30/Dec/2026:12:00:00 +0000] "GET / HTTP/1.1" 200 512 "-" "client"`.
-- **Kaynağı uygulamaya ekleme:** Örneğin `config.py` içindeki `LOG_FILES`'a
-  `"Apache Access": ("apache", LOG_DIR / "access.log")` veya
-  `"SSH Auth": ("ssh", LOG_DIR / "auth.log")` girdisi ekleyin ve logu o dosya
-  yoluna yazın/kopyalayın. JSON Lines için de
-  `"Host Telemetry": ("linux", LOG_DIR / "telemetry.jsonl")` kullanabilirsiniz.
-  Uygulamayı yeniden başlatıp panelden analiz başlatın. Bu bir canlı takip değil;
-  analiz anındaki dosyayı baştan okur.
+- **Ek log kaynakları:** `SENTINEL_SSH_LOG`, `SENTINEL_LINUX_LOG`,
+  `SENTINEL_HDFS_LOG`, `SENTINEL_WINDOWS_LOG`, `SENTINEL_ANDROID_LOG` ve
+  `SENTINEL_BGL_LOG` ile ilgili gerçek dosya yolları verilebilir. `LOG_FILES`
+  statik analiz için ayrı kalır.
 - **ModSecurity/WAF audit log:** WAF'ın isteği neden engellediğini ve kural
   kimliğini kaydeder; yalnızca access log ile görünmeyen exploit denemelerinin
   incelenmesine yardım eder. Önce staging/audit modunda yapılandırın ve logu
@@ -176,42 +185,69 @@ Sentinel otomatik ban veya güvenlik duvarı değişikliği yapmaz.
 
 ### Backend ve otomatik ajanı çalıştırma
 
-Otomatik ajan için bağımlılığı bir kez kurun:
+Proje bağımlılıkları (`pip install -r requirements.txt`) ağ telemetrisi
+bağımlılığını da kurar; ajan proje içinde gelir, ayrıca indirip kurmanız gerekmez.
+API anahtarı ilk çalıştırmada `data/.telemetry_api_key` dosyasına rastgele
+üretilip kaydedilir ve sonraki açılışlarda aynı anahtar kullanılır. Dosya git
+dışında tutulur ve yalnızca yerel kullanıcı tarafından okunabilir. İsterseniz
+`SENTINEL_TELEMETRY_API_KEY` ortam değişkeniyle dosya yerine kendi anahtarınızı
+belirleyebilirsiniz.
 
 ```bash
-python3 -m pip install -r agent/requirements.txt
-```
-
-Backend ve ajan aynı API anahtarını kullanır. Geliştirme terminalinde sunucudan
-önce rastgele, yalnızca yerel testte kullanılacak bir değer ayarlayın:
-
-```bash
-export SENTINEL_TELEMETRY_API_KEY='local-development-secret-change-me'
 python3 main.py
 ```
 
-Windows PowerShell'de karşılığı:
-`$env:SENTINEL_TELEMETRY_API_KEY = "local-development-secret-change-me"`.
-Anahtar ayarlanmamışsa ingest endpoint'i `503` döndürür; eksik/yanlış anahtar
-`401` döndürür. Bu anahtarı URL'ye koymayın veya kaynak koda eklemeyin.
+İstemci anahtarı eksik/yanlışsa ingest endpoint'i `401` döndürür. Anahtarı
+URL'ye koymayın veya kaynak koda eklemeyin.
 İsteğe bağlı `SENTINEL_PASSWORD` panel parolası ayarlıysa ajan bu env değerini
 Basic Auth için de kullanır. Varsayılan backend yalnızca `127.0.0.1`'de dinler.
-`main.py` başladığında ajan aynı bilgisayarda otomatik açılır; yapılandırılmış
-`LOG_FILES` kaynaklarını dosya sonundan izler ve ağ bağlantılarını örnekler.
+`main.py` varsayılan `SENTINEL_LOG_MODE=simulated` modunda canlı log simülatörünü
+ve ajanı başlatır. Simülatör mevcut SSH, Apache, Linux, HDFS, Windows, Android ve
+BGL biçimlerinin yanında `auth.log` ve journald biçiminde satırları
+`data/live-logs/` altına ekler; ajan bu dosyaları dosya sonundan izler ve ağ
+bağlantı metadatasını örnekler. Canlı Telemetri sayfası sistem loglarını,
+endpoint ağ olaylarını ve bunlardan üretilen uyarıları ayrı akışlarda gösterir.
+Genel Bakış sayfası son sekiz canlı log kaydını, parser analizini ve varsa kural
+uyarılarını gösterir; veriler dört saniyede bir yenilenir.
+İstekler API'nin kayıt ve gövde boyutu sınırlarına göre otomatik bölünür; geçici
+HTTP hatalarında yeniden gönderim aynı olay kimliklerini kullanır.
+Bu klasör Git'e eklenmez.
 `Ctrl+C` ile backend kapanınca ajan da durur. Ajanı kapatmak isterseniz
-`SENTINEL_AUTO_START_AGENT=0` ayarlayın. API anahtarı tanımlı değilse backend
-çalışır ama otomatik ajan başlatılmaz.
+`SENTINEL_AUTO_START_AGENT=0` ayarlayın.
+
+Gerçek Linux sunucu loglarını kullanmak için `SENTINEL_LOG_MODE=system` ile
+başlatın. Sistem modu simülatörü kapatır; mevcut `auth.log`/`secure` ve
+Apache/Nginx erişim loglarını bulmayı dener, ayrıca auth dosyası yoksa Linux'ta
+`journalctl` kullanır. `SENTINEL_JOURNALCTL=1` ile journald'ı zorlayabilir,
+`SENTINEL_JOURNALCTL=0` ile kapatabilirsiniz. Aynı auth olaylarını hem dosyadan
+hem journald'dan toplamak denemeleri iki kez sayabilir; normalde ikisinden birini
+kullanın. Bu modda dosya izinlerini yönetici yetkisi vermeden yapılandırın.
+
+Panel açık ve varsayılan simülasyon modu çalışırken DDoS alarm akışını güvenle
+denemek için ayrı bir terminalde çalıştırın:
+
+```bash
+python3 -m agent.log_simulator --scenario ddos
+```
+
+Bu komut ağa trafik göndermez; yalnızca test için 10 ayrılmış TEST-NET kaynak
+adresinden toplam 600 Apache biçimli erişim satırını canlı loga ekler. Ajan
+satırları alıp `possible_ddos` uyarısını üretmelidir. Kural 60 saniyede aynı
+host için en az 600 HTTP isteği ve en az 10 farklı kaynak gerektirir. Normal
+geliştirme simülatörü saldırı senaryosu üretmez. Tek kaynaklı `http_flood`
+sayımı ise aynı hedef ve URI için yapılır; farklı sayfalara giden istekler
+birbirine eklenmez.
 
 Ajan kayıt yazma endpoint'i `POST /api/telemetry/ingest` olup tek JSON nesnesi
 veya en fazla 100 kayıtlık JSON dizisi kabul eder. Her kayıtta `agent_id`,
 `hostname`, `os`, `timestamp` ve `event_type` (`heartbeat`, `log_line` ya da
 `network`) bulunur; HTTP isteği `X-API-Key` başlığını taşımalıdır. Gövde 1 MiB
-ile sınırlıdır. Panelin okuma endpoint'leri `GET /api/telemetry/summary`,
+ile sınırlıdır. İsteğe bağlı `event_id` aynı ajan için tekrar gönderilen
+kayıtların çift sayılmasını önler; ajan bunu log ve ağ kayıtlarına otomatik ekler.
+Panelin okuma endpoint'leri `GET /api/telemetry/summary`,
 `GET /api/telemetry/events` ve `GET /api/telemetry/agents` adresleridir.
-Heartbeat'i son 45 saniye içinde alınan ajan çevrimiçi sayılır. Varsayılan
-`LOG_FILES` örnek veri dosyalarını gösterir; gerçek canlı loglar için bu
-ayarları bilgisayardaki gerçek dosya yollarına yönlendirip backend'i yeniden
-başlatın. Ajan başlangıçta geçmiş satırları göndermez, yalnızca sonradan eklenen
+Heartbeat'i son 45 saniye içinde alınan ajan çevrimiçi sayılır. Ajan başlangıçta
+geçmiş satırları göndermez, yalnızca sonradan eklenen
 satırları alır. İzin verilmeyen süreçler atlanır; kalan süreçlerin ağ bağlantıları izlenmeye
 devam eder. Bu kısıtlama için ajan tek bir uyarı yazar, her örneklemede tekrar etmez.
 

@@ -4,8 +4,16 @@
 
   async function request(url, options) {
     const response = await fetch(url, options);
-    const body = await response.json().catch(() => null);
+    let body;
+    try {
+      body = await response.json();
+    } catch {
+      if (response.ok) throw new Error("Sunucu geçerli JSON döndürmedi");
+    }
     if (!response.ok) throw new Error(body?.detail || `Sunucu ${response.status}`);
+    if (body === null || typeof body !== "object") {
+      throw new Error("Sunucu boş veya geçersiz yanıt döndürdü");
+    }
     return body;
   }
 
@@ -25,47 +33,68 @@
     const [protocolFilter, setProtocolFilter] = useState("");
     const [severityFilter, setSeverityFilter] = useState("");
     const [searchFilter, setSearchFilter] = useState("");
+    const [debouncedSearchFilter, setDebouncedSearchFilter] = useState("");
     const [autoRefresh, setAutoRefresh] = useState(true);
     const [error, setError] = useState("");
-    const inFlight = useRef(false);
+
+    useEffect(() => {
+      const timer = window.setTimeout(
+        () => setDebouncedSearchFilter(searchFilter),
+        250,
+      );
+      return () => window.clearTimeout(timer);
+    }, [searchFilter]);
 
     useEffect(() => {
       let active = true;
+      let inFlight = false;
+      const controller = new AbortController();
       async function refresh() {
-        if (inFlight.current) return;
-        inFlight.current = true;
+        if (inFlight) return;
+        inFlight = true;
         try {
           const query = new URLSearchParams({ limit: "250" });
           if (agentFilter) query.set("agent_id", agentFilter);
-          if (protocolFilter) query.set("protocol", protocolFilter);
           if (severityFilter) query.set("severity", severityFilter);
-          if (searchFilter) query.set("search", searchFilter);
-          const [nextSummary, nextAgents, nextEvents] = await Promise.all([
-            request("/api/telemetry/summary"),
-            request("/api/telemetry/agents"),
-            request(`/api/telemetry/events?${query}`),
+          if (debouncedSearchFilter) query.set("search", debouncedSearchFilter);
+          const networkQuery = new URLSearchParams(query);
+          networkQuery.set("event_type", "network");
+          if (protocolFilter) networkQuery.set("protocol", protocolFilter);
+          const logQuery = new URLSearchParams(query);
+          logQuery.set("event_type", "log_line");
+          const [nextSummary, nextAgents, nextNetworkEvents, nextLogEvents] = await Promise.all([
+            request("/api/telemetry/summary", { signal: controller.signal }),
+            request("/api/telemetry/agents", { signal: controller.signal }),
+            request(`/api/telemetry/events?${networkQuery}`, { signal: controller.signal }),
+            request(`/api/telemetry/events?${logQuery}`, { signal: controller.signal }),
           ]);
           if (active) {
             setSummary(nextSummary);
             setAgents(nextAgents.items);
-            setEvents(nextEvents.items);
+            setEvents([...nextNetworkEvents.items, ...nextLogEvents.items].sort(
+              (left, right) => new Date(right.timestamp).getTime() - new Date(left.timestamp).getTime(),
+            ));
             setError("");
           }
         } catch (requestError) {
-          if (active) setError(`Canlı telemetri alınamadı: ${requestError.message}`);
+          if (active && requestError.name !== "AbortError") {
+            setError(`Canlı telemetri alınamadı: ${requestError.message}`);
+          }
         } finally {
-          inFlight.current = false;
+          inFlight = false;
         }
       }
       refresh();
       const timer = autoRefresh ? window.setInterval(refresh, 4000) : null;
       return () => {
         active = false;
+        controller.abort();
         if (timer) window.clearInterval(timer);
       };
-    }, [agentFilter, autoRefresh, protocolFilter, searchFilter, severityFilter]);
+    }, [agentFilter, autoRefresh, debouncedSearchFilter, protocolFilter, severityFilter]);
 
     const networkEvents = events.filter(item => item.event_type === "network");
+    const logEvents = events.filter(item => item.event_type === "log_line");
     const alertItems = events.flatMap(item => (item.alerts || []).map(alert => ({
       ...alert,
       protocol: item.protocol,
@@ -188,6 +217,44 @@
         h("tbody", null, networkBody),
       ),
     );
+    const logRows = logEvents.map((item, index) => h(
+      "tr",
+      { key: `${item.agent_id}-${item.timestamp}-${index}` },
+      h("td", null, formatTime(item.timestamp)),
+      h("td", null, `${item.hostname} / ${item.agent_id}`),
+      h("td", null, item.log_type),
+      h("td", null, item.event_name || item.process_name || item.log_type),
+      h("td", null, h(
+        "span",
+        { className: `severity-badge severity-${item.severity}` },
+        item.severity,
+      )),
+      h("td", { title: item.line || item.message }, item.message || item.line),
+    ));
+    const logBody = logRows.length
+      ? logRows
+      : h("tr", null, h(
+        "td",
+        { colSpan: 6, className: "empty" },
+        error ? "Canlı loglar alınamadı." : "Henüz canlı sistem logu alınmadı.",
+      ));
+    const logTable = h(
+      "div",
+      { className: "table-scroll" },
+      h(
+        "table",
+        { className: "report-table telemetry-log-table" },
+        h("thead", null, h("tr", null,
+          h("th", null, "Zaman"),
+          h("th", null, "Ajan / Host"),
+          h("th", null, "Kaynak"),
+          h("th", null, "Olay / Süreç"),
+          h("th", null, "Seviye"),
+          h("th", null, "Mesaj"),
+        )),
+        h("tbody", null, logBody),
+      ),
+    );
     const alertRows = alertItems.map(alert => h(
       "article",
       { className: "telemetry-alert", key: alert.id },
@@ -222,12 +289,112 @@
         h("article", { className: "metric" }, h("span", null, "Son Güncelleme"), h("strong", { className: "telemetry-last-updated" }, formatTime(summary.last_updated)))),
       Panel("Bağlı Ajanlar", "Heartbeat üzerinden çevrimiçi durumu", agentTable),
       Panel(
+        "Canlı Sistem Logları",
+        "auth.log, journald ve servis loglarından alınan yeni kayıtlar",
+        logTable,
+        h("span", { className: "badge" }, `${logEvents.length} LOG KAYDI`),
+      ),
+      Panel(
         "Endpoint Ağ Telemetrisi",
         "Yalnızca canlı endpoint olayları · mevcut statik analiz sayaçlarından ayrı",
         h("div", null, filters, networkTable),
         h("span", { className: "badge" }, `${networkEvents.length} AĞ OLAYI`),
       ),
       Panel("Telemetri Alarm Akışı", "Endpoint ve log satırı telemetrisinden üretilen uyarılar", alertList),
+    );
+  }
+
+  function OverviewLiveLogs({ onOpenTelemetry }) {
+    const [summary, setSummary] = useState({});
+    const [items, setItems] = useState([]);
+    const [error, setError] = useState("");
+
+    useEffect(() => {
+      let active = true;
+      let inFlight = false;
+      const controller = new AbortController();
+      async function refresh() {
+        if (inFlight) return;
+        inFlight = true;
+        try {
+          const [nextSummary, nextEvents] = await Promise.all([
+            request("/api/telemetry/summary", { signal: controller.signal }),
+            request("/api/telemetry/events?event_type=log_line&limit=8", {
+              signal: controller.signal,
+            }),
+          ]);
+          if (active) {
+            setSummary(nextSummary);
+            setItems(nextEvents.items);
+            setError("");
+          }
+        } catch (requestError) {
+          if (active && requestError.name !== "AbortError") {
+            setError(`Canlı log analizi alınamadı: ${requestError.message}`);
+          }
+        } finally {
+          inFlight = false;
+        }
+      }
+
+      refresh();
+      const timer = window.setInterval(refresh, 4000);
+      return () => {
+        active = false;
+        controller.abort();
+        window.clearInterval(timer);
+      };
+    }, []);
+
+    const formatTime = value => value ? new Date(value).toLocaleString("tr-TR") : "—";
+    const rows = items.map((item, index) => {
+      const alertTypes = (item.alerts || []).map(alert => alert.type).join(", ");
+      return h("tr", { key: `${item.agent_id}-${item.timestamp}-${index}` },
+        h("td", null, formatTime(item.timestamp)),
+        h("td", null, `${item.hostname} / ${item.log_type}`),
+        h("td", null, item.event_name || "log_line"),
+        h("td", null, h(
+          "span",
+          { className: `severity-badge severity-${item.severity}` },
+          item.severity,
+        )),
+        h("td", { className: alertTypes ? "overview-live-alert" : "" },
+          alertTypes || "Kural uyarısı yok"),
+        h("td", { title: item.line || item.message }, item.message || item.line),
+      );
+    });
+    const body = rows.length
+      ? rows
+      : h("tr", null, h("td", {
+        colSpan: 6,
+        className: "empty",
+      }, error ? "Canlı loglar şu anda yüklenemiyor." : "Henüz canlı sistem logu alınmadı."));
+    const table = h("div", { className: "table-scroll" },
+      h("table", { className: "report-table overview-live-log-table" },
+        h("thead", null, h("tr", null,
+          h("th", null, "Zaman"),
+          h("th", null, "Host / Kaynak"),
+          h("th", null, "Analiz"),
+          h("th", null, "Seviye"),
+          h("th", null, "Tespit"),
+          h("th", null, "Kayıt"))),
+        h("tbody", null, body)));
+    const content = h("div", null,
+      error && h("div", { className: "telemetry-error", role: "alert" }, error),
+      h("div", { className: "overview-live-meta" },
+        h("span", null, `Toplam ${Number(summary.total_events || 0).toLocaleString("tr-TR")} olay`),
+        h("span", null, `${Number(summary.telemetry_alerts || 0).toLocaleString("tr-TR")} telemetri uyarısı`),
+        h("span", null, `Son telemetri: ${formatTime(summary.last_updated)}`)),
+      table);
+
+    return Panel(
+      "Anlık Canlı Log Analizleri",
+      "Ajanlardan alınan son kayıtlar · 4 saniyede bir yenilenir",
+      content,
+      h("button", {
+        className: "button",
+        onClick: onOpenTelemetry,
+      }, "Tüm telemetriyi aç"),
     );
   }
 
@@ -668,6 +835,7 @@
             ? h(AnalysisProgressRing)
             : h("button", { className: "button button-primary", onClick: analyze }, "Analizi Başlat")),
         h("section", { className: "metrics" }, metricCards),
+        h(OverviewLiveLogs, { onOpenTelemetry: () => setPage("telemetry") }),
         h("section", { className: "dashboard-grid" },
           BarChart("Kaynaklara Göre Şüpheli Davranış", status.source_titles.map(title => ({
             label: title,
