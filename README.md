@@ -31,7 +31,8 @@ pickle/joblib güvenlik nedeniyle kullanılmaz.
 - Risk puanı: olay şiddeti, tekrar sayısı, kaynağın güvenilirliği ve IP geçmişi
 - Log risk etiketleri uygulamaya özgüdür (CVSS güvenlik açıklarını puanlar): 0-29 düşük, 30-59 orta, 60-79 yüksek, 80-100 kritik
 - Brute-force detayında en yoğun 5 dakikalık aralıkların grafiği ve açılabilir aktivite tablosu
-- Alert/incident oluşturma, atama, durum ve not yönetimi
+- Alert/incident oluşturma, atama, durum, not, metin/URL kanıtı ve olay geçmişi
+- Önem/kaynak filtreli tarayıcı bildirimleri ve isteğe bağlı sunucu webhook'u
 - Audit log: ban, incident, feedback ve model işlemleri
 - Banlı IP listeleme ve kaldırma
 - Human-feedback ile supervised model yeniden eğitimi
@@ -83,6 +84,14 @@ pickle/joblib güvenlik nedeniyle kullanılmaz.
 - **Ban yönetimi:** `GET /api/bans`, `POST /api/bans/{ip}`, `DELETE /api/bans/{ip}`
 - **Incident yönetimi:** `GET /api/incidents`, `POST /api/incidents`,
   `PATCH /api/incidents/{id}`
+- **Bildirim tercihleri:** Panelde **Bildirim Tercihleri** sayfası önem/kaynak filtrelerini
+  ayarlar. Bu filtreler panel kullanıcıları arasında ortaktır ve
+  `data/notifications.json` dosyasında saklanır. Tarayıcı bildirimi izni ise yalnızca
+  etkinleştirildiği tarayıcıda tutulur.
+- **Webhook:** URL'yi yalnızca sunucu ortamında `SENTINEL_ALERT_WEBHOOK_URL` olarak,
+  HTTPS adresiyle ayarlayın; URL/gizli bilgi arayüzde gösterilmez. Webhook isteği
+  alarm tipi, önem, kaynak, makine adı, IP ve zaman bilgisini gönderir; ham log
+  mesajını göndermez. Panelden webhook'u ve önem/kaynak filtrelerini etkinleştirin.
 - **Audit kayıtları:** `GET /api/audit`
 - **Yeni log kaynağı:** Genel Bakış'taki "Log Kaynağı Ekle" düğmesini kullanın. Dosya
   Sentinel'in çalıştığı bilgisayarda olmalı ve desteklenen türlerden birine uymalıdır.

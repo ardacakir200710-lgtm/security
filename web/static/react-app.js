@@ -854,6 +854,17 @@
     const [incidents, setIncidents] = useState([]);
     const [audit, setAudit] = useState([]);
     const [models, setModels] = useState([]);
+    const [notificationSettings, setNotificationSettings] = useState({
+      severities: ["critical", "high"],
+      sources: [],
+      webhook_enabled: false,
+      webhook_configured: false,
+    });
+    const [browserNotificationsEnabled, setBrowserNotificationsEnabled] = useState(
+      () => localStorage.getItem("sentinel-browser-notifications") === "true",
+    );
+    const [incidentDrafts, setIncidentDrafts] = useState({});
+    const [notificationSaving, setNotificationSaving] = useState(false);
     const [mlAnomalies, setMlAnomalies] = useState([]);
     const [search, setSearch] = useState("");
     const [source, setSource] = useState("");
@@ -868,6 +879,11 @@
     const [analysisRunning, setAnalysisRunning] = useState(false);
     const analysisCounts = useRef({ done: 0, total: 1 });
     const liveFindingsRequest = useRef({ loading: false, stale: false });
+    const notificationSettingsRef = useRef(notificationSettings);
+    const browserNotificationsEnabledRef = useRef(browserNotificationsEnabled);
+    const notificationsReadyRef = useRef(false);
+    notificationSettingsRef.current = notificationSettings;
+    browserNotificationsEnabledRef.current = browserNotificationsEnabled;
 
     const [modalClosing, setModalClosing] = useState(false);
     const [sortKey, setSortKey] = useState("timestamp");
@@ -962,6 +978,113 @@
       }
     }
 
+    async function loadNotificationSettings() {
+      try {
+        const settings = await request("/api/notifications/settings");
+        setNotificationSettings(settings);
+        notificationsReadyRef.current = true;
+      } catch (error) {
+        setToast(`Bildirim ayarları alınamadı: ${error.message}`);
+      }
+    }
+
+    async function saveNotificationSettings() {
+      setNotificationSaving(true);
+      try {
+        const saved = await request("/api/notifications/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            severities: notificationSettings.severities,
+            sources: notificationSettings.sources,
+            webhook_enabled: notificationSettings.webhook_enabled,
+          }),
+        });
+        setNotificationSettings(saved);
+        setToast("Bildirim tercihleri kaydedildi");
+      } catch (error) {
+        setToast(`Bildirim tercihleri kaydedilemedi: ${error.message}`);
+      } finally {
+        setNotificationSaving(false);
+      }
+    }
+
+    async function toggleBrowserNotifications(enabled) {
+      if (!enabled) {
+        localStorage.setItem("sentinel-browser-notifications", "false");
+        setBrowserNotificationsEnabled(false);
+        return;
+      }
+      if (!("Notification" in window) || !window.isSecureContext) {
+        setToast("Tarayıcı bildirimi için desteklenen tarayıcı ve güvenli bağlantı gerekir");
+        return;
+      }
+      try {
+        const permission = await window.Notification.requestPermission();
+        if (permission !== "granted") {
+          setToast("Tarayıcı bildirim izni verilmedi");
+          return;
+        }
+        localStorage.setItem("sentinel-browser-notifications", "true");
+        setBrowserNotificationsEnabled(true);
+        setToast("Tarayıcı bildirimleri etkin");
+      } catch (error) {
+        setToast(`Tarayıcı bildirimi açılamadı: ${error.message}`);
+      }
+    }
+
+    function showBrowserAlerts(alerts) {
+      if (
+        !browserNotificationsEnabledRef.current
+        || !notificationsReadyRef.current
+        || !("Notification" in window)
+        || window.Notification.permission !== "granted"
+      ) return;
+      const settings = notificationSettingsRef.current;
+      alerts
+        .filter(alert => settings.severities.includes(alert.severity))
+        .filter(alert => !settings.sources.length || settings.sources.includes(alert.source))
+        .forEach(alert => {
+          try {
+            new window.Notification(`${alert.severity.toUpperCase()} · ${alert.type}`, {
+              body: `${alert.source} · ${alert.hostname}`,
+              tag: alert.id,
+            });
+          } catch (error) {
+            setToast(`Tarayıcı bildirimi gösterilemedi: ${error.message}`);
+          }
+        });
+    }
+
+    function updateIncidentDraft(incidentId, field, value) {
+      setIncidentDrafts(previous => ({
+        ...previous,
+        [incidentId]: { ...previous[incidentId], [field]: value },
+      }));
+    }
+
+    async function updateIncident(item, changes) {
+      try {
+        await request(`/api/incidents/${encodeURIComponent(item.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(changes),
+        });
+        await loadOperations();
+        setToast("Incident güncellendi");
+        return true;
+      } catch (error) {
+        setToast(`Incident güncellenemedi: ${error.message}`);
+        return false;
+      }
+    }
+
+    useEffect(() => {
+      if (page !== "notifications") return;
+      loadSources();
+      loadNotificationSettings();
+    }, [page]);
+
     async function loadBans() {
       try {
         const result = await request("/api/bans");
@@ -976,6 +1099,7 @@
       loadStatus();
       loadOperations();
       loadBans();
+      loadNotificationSettings();
       const stream = new EventSource("/api/events");
       stream.onopen = () => {
         loadStatus();
@@ -983,7 +1107,10 @@
       };
       stream.onmessage = event => {
         const data = JSON.parse(event.data);
-        if (data.type === "telemetry_findings") loadLiveFindings();
+        if (data.type === "telemetry_findings") {
+          showBrowserAlerts(data.new_alerts || []);
+          loadLiveFindings();
+        }
         if (data.type === "resync") {
           loadStatus();
           loadLiveFindings();
@@ -1145,6 +1272,7 @@
       ["incidents", "! Alert / Incident"],
       ["audit", "≡ Audit Log"],
       ["models", "◇ Model Kayıtları"],
+      ["notifications", "♧ Bildirim Tercihleri"],
     ].map(([key, label]) => h("button", {
       key,
       className: `nav-item ${page === key ? "active" : ""}`,
@@ -1302,14 +1430,197 @@
     } else if (page === "telemetry") {
       content = h(TelemetryPage);
     } else if (page === "incidents") {
-      const incidentCards = incidents.map(item =>
-        h("article", { className: "incident-card", key: item.id },
-          h("strong", null, item.title),
-          h("span", null, `${item.status} · Risk ${item.risk_score}`),
-          h("p", null, item.address),
+      const statusLabels = {
+        open: "Açık",
+        investigating: "İncelemede",
+        resolved: "Çözüldü",
+        closed: "Kapalı",
+      };
+      const historyDetails = details => Object.entries(details || {}).map(([key, value]) => {
+        if (key === "status") {
+          return `Durum: ${statusLabels[value.from] || value.from} → ${statusLabels[value.to] || value.to}`;
+        }
+        if (key === "assignee") return `Atanan kişi: ${value.from || "yok"} → ${value.to || "yok"}`;
+        if (key === "note") return "İş notu eklendi";
+        if (key === "evidence") return "Kanıt eklendi";
+        if (key === "description") return "Açıklama değiştirildi";
+        if (key === "title") return `Başlık: ${value}`;
+        return `${key}: ${JSON.stringify(value)}`;
+      }).join(" · ");
+      const incidentCards = incidents.map(item => {
+        const draft = incidentDrafts[item.id] || {};
+        const notes = item.notes || [];
+        const evidence = item.evidence || [];
+        const history = item.history || [];
+        return h("article", { className: "incident-card", key: item.id },
+          h("div", { className: "incident-head" },
+            h("strong", null, item.title),
+            h("span", { className: `risk-badge risk-${item.severity === "critical" ? "kritik" : item.severity === "high" ? "yüksek" : item.severity === "medium" ? "orta" : "düşük"}` },
+              `${item.severity} · Risk ${item.risk_score}`)),
+          h("div", { className: "incident-meta" },
+            `Oluşturuldu ${formatLocalTimestamp(item.created_at)} · Güncellendi ${formatLocalTimestamp(item.updated_at)}`),
+          item.description && h("p", null, item.description),
+          item.address && h("p", null, `Adres: ${item.address}`),
           h("div", { className: "mitre-list" },
-            (item.mitre || []).map(tag => h("span", { className: "mitre-tag", key: tag.id }, `${tag.id} ${tag.name}`)))));
-      content = Panel("Alert / Incident Yönetimi", "Incident durumu ve olay zinciri", h("div", { className: "incident-list" }, incidentCards));
+            (item.mitre || []).map(tag => h("span", { className: "mitre-tag", key: tag.id }, `${tag.id} ${tag.name}`))),
+          h("div", { className: "incident-controls" },
+            h("label", null, "Durum",
+              h("select", {
+                value: item.status,
+                onChange: event => updateIncident(item, { status: event.target.value }),
+              }, Object.entries(statusLabels).map(([value, label]) => h("option", { key: value, value }, label)))),
+            h("form", { className: "incident-assignee-form", onSubmit: async event => {
+              event.preventDefault();
+              await updateIncident(item, { assignee: draft.assignee ?? item.assignee ?? "" });
+            } },
+            h("label", null, "Atanan kişi",
+              h("input", {
+                value: draft.assignee ?? item.assignee ?? "",
+                maxLength: 100,
+                placeholder: "Kullanıcı adı",
+                onChange: event => updateIncidentDraft(item.id, "assignee", event.target.value),
+              })),
+            h("button", { className: "button", type: "submit" }, "Ata"))),
+          h("form", { className: "incident-entry-form", onSubmit: async event => {
+            event.preventDefault();
+            const note = (draft.note || "").trim();
+            if (note && await updateIncident(item, { note })) updateIncidentDraft(item.id, "note", "");
+          } },
+          h("label", null, "İş notu",
+            h("textarea", {
+              value: draft.note || "",
+              maxLength: 2000,
+              rows: 2,
+              onChange: event => updateIncidentDraft(item.id, "note", event.target.value),
+            })),
+          h("button", { className: "button", type: "submit", disabled: !(draft.note || "").trim() }, "Not ekle")),
+          notes.length > 0 && h("div", { className: "incident-notes" },
+            h("strong", null, "Notlar"),
+            notes.map((note, index) => h("p", { key: `${note.created_at}-${index}` },
+              h("span", null, `${note.actor || "panel"} · ${formatLocalTimestamp(note.created_at)}`),
+              h("br"),
+              note.text))),
+          h("form", { className: "incident-entry-form", onSubmit: async event => {
+            event.preventDefault();
+            const value = (draft.evidence || "").trim();
+            if (value && await updateIncident(item, { evidence: value })) updateIncidentDraft(item.id, "evidence", "");
+          } },
+          h("label", null, "Kanıt / referans (metin veya URL)",
+            h("textarea", {
+              value: draft.evidence || "",
+              maxLength: 2000,
+              rows: 2,
+              onChange: event => updateIncidentDraft(item.id, "evidence", event.target.value),
+            })),
+          h("button", { className: "button", type: "submit", disabled: !(draft.evidence || "").trim() }, "Kanıt ekle")),
+          evidence.length > 0 && h("div", { className: "incident-evidence" },
+            h("strong", null, "Kanıtlar"),
+            evidence.map((entry, index) => h("p", { key: `${entry.created_at}-${index}` },
+              h("span", null, `${entry.actor || "panel"} · ${formatLocalTimestamp(entry.created_at)}`),
+              h("br"),
+              entry.text))),
+          h("details", { className: "incident-history" },
+            h("summary", null, `Olay geçmişi (${history.length})`),
+            h("div", null, history.slice(-25).reverse().map((entry, index) => h("div", {
+              className: "incident-history-entry",
+              key: `${entry.created_at}-${index}`,
+            },
+            h("strong", null, entry.action === "created" ? "Incident oluşturuldu" : "Incident güncellendi"),
+            h("span", null, `${entry.actor || "panel"} · ${formatLocalTimestamp(entry.created_at)}`),
+            historyDetails(entry.details) && h("small", null, historyDetails(entry.details)))))));
+      });
+      content = Panel("Alert / Incident Yönetimi", "Atama, durum, notlar, kanıtlar ve son olay geçmişi",
+        h("div", { className: "incident-list" }, incidentCards.length
+          ? incidentCards
+          : h("div", { className: "empty" }, "Henüz incident yok")));
+    } else if (page === "notifications") {
+      const availableSources = [...new Set([
+        ...logSources.map(item => item.title),
+        "Endpoint Telemetry",
+      ])];
+      const severityLabels = [
+        ["critical", "Kritik"],
+        ["high", "Yüksek"],
+        ["medium", "Orta"],
+        ["low", "Düşük"],
+      ];
+      const preferenceFilters = h("div", { className: "notification-preferences" },
+        h("label", { className: "notification-option" },
+          h("input", {
+            type: "checkbox",
+            checked: notificationSettings.webhook_enabled,
+            disabled: !notificationSettings.webhook_configured,
+            onChange: event => setNotificationSettings(previous => ({
+              ...previous,
+              webhook_enabled: event.target.checked,
+            })),
+          }),
+          "Sunucu webhook bildirimlerini etkinleştir"),
+        h("p", { className: "page-description" },
+          notificationSettings.webhook_configured
+            ? "Webhook URL sunucu ortamında tanımlı; adres ve gizli bilgiler panelde gösterilmez."
+            : "Webhook kullanmak için sunucuda SENTINEL_ALERT_WEBHOOK_URL değişkenini HTTPS adresiyle ayarlayın."),
+        h("fieldset", null,
+          h("legend", null, "Bildirim önemleri"),
+          severityLabels.map(([value, label]) => h("label", { className: "notification-option", key: value },
+            h("input", {
+              type: "checkbox",
+              checked: notificationSettings.severities.includes(value),
+              onChange: event => setNotificationSettings(previous => ({
+                ...previous,
+                severities: event.target.checked
+                  ? [...previous.severities, value]
+                  : previous.severities.filter(item => item !== value),
+              })),
+            }),
+            label))),
+        h("fieldset", null,
+          h("legend", null, "Kaynaklar (boş seçim tüm kaynaklar demektir)"),
+          availableSources.length
+            ? availableSources.map(title => h("label", { className: "notification-option", key: title },
+              h("input", {
+                type: "checkbox",
+                checked: notificationSettings.sources.includes(title),
+                onChange: event => setNotificationSettings(previous => ({
+                  ...previous,
+                  sources: event.target.checked
+                    ? [...previous.sources, title]
+                    : previous.sources.filter(item => item !== title),
+                })),
+              }),
+              title))
+            : h("p", { className: "empty" }, "Henüz log kaynağı yok"),
+          h("button", {
+            className: "button",
+            type: "button",
+            onClick: () => setNotificationSettings(previous => ({ ...previous, sources: [] })),
+          }, "Tüm kaynaklar")),
+        h("button", {
+          className: "button button-primary",
+          type: "button",
+          disabled: notificationSaving,
+          onClick: saveNotificationSettings,
+        }, notificationSaving ? "Kaydediliyor…" : "Tercihleri kaydet"));
+      content = h("div", null,
+        h("header", { className: "page-header" },
+          h("div", null,
+            h("p", { className: "breadcrumb" }, "Sentinel SOC / Bildirimler"),
+            h("h1", null, "Bildirim Tercihleri"),
+            h("p", { className: "page-description" }, "Önem ve log kaynağına göre alarm bildirimlerini filtreleyin")),
+          h("button", { className: "button", onClick: loadNotificationSettings }, "Yenile")),
+        Panel("Tarayıcı Bildirimleri", "Bildirim izni yalnızca bu tarayıcıda saklanır",
+          h("div", { className: "notification-settings" },
+            h("p", null, !("Notification" in window)
+              ? "Bu tarayıcı masaüstü bildirimlerini desteklemiyor."
+              : `Tarayıcı izni: ${window.Notification.permission}`),
+            h("button", {
+              className: "button",
+              type: "button",
+              disabled: !("Notification" in window),
+              onClick: () => toggleBrowserNotifications(!browserNotificationsEnabled),
+            }, browserNotificationsEnabled ? "Tarayıcı bildirimlerini kapat" : "Tarayıcı bildirimlerini aç"))),
+        Panel("Webhook ve Filtreler", "Webhook sunucu ortam değişkeninden yapılandırılır; tercihler paneldeki kullanıcılarla paylaşılır",
+          h("div", { className: "notification-settings" }, preferenceFilters)));
     } else if (page === "audit") {
       const auditRows = audit.map(item =>
         h("div", { className: "audit-row", key: item.id },

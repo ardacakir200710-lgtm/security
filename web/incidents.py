@@ -10,6 +10,9 @@ from uuid import uuid4
 
 
 INCIDENT_STATUSES = {"open", "investigating", "resolved", "closed"}
+MAX_INCIDENT_HISTORY = 500
+MAX_INCIDENT_EVIDENCE = 100
+MAX_INCIDENT_NOTES = 200
 
 
 class IncidentStore:
@@ -28,7 +31,13 @@ class IncidentStore:
         if not isinstance(data, dict):
             return {}
         return {
-            str(key): item for key, item in data.items()
+            str(key): {
+                **item,
+                "notes": item.get("notes") if isinstance(item.get("notes"), list) else [],
+                "evidence": item.get("evidence") if isinstance(item.get("evidence"), list) else [],
+                "history": item.get("history") if isinstance(item.get("history"), list) else [],
+            }
+            for key, item in data.items()
             if isinstance(item, dict) and item.get("id") == key
         }
 
@@ -44,7 +53,17 @@ class IncidentStore:
     def get(self, incident_id):
         return self._items.get(incident_id)
 
-    def create(self, data):
+    @staticmethod
+    def _record_history(item, action, actor, details=None):
+        item["history"].append({
+            "action": action,
+            "actor": str(actor or "panel")[:100],
+            "details": details or {},
+            "created_at": datetime.now().astimezone().isoformat(),
+        })
+        del item["history"][:-MAX_INCIDENT_HISTORY]
+
+    def create(self, data, actor="panel"):
         now = datetime.now().astimezone().isoformat()
         incident_id = str(uuid4())
         item = {
@@ -58,32 +77,72 @@ class IncidentStore:
             "address": str(data.get("address") or "")[:100],
             "mitre": data.get("mitre") if isinstance(data.get("mitre"), list) else [],
             "notes": [],
+            "evidence": [],
+            "history": [],
             "created_at": now,
             "updated_at": now,
         }
+        self._record_history(item, "created", actor, {"title": item["title"]})
         with self._lock:
             self._items[incident_id] = item
             self._save()
         return item
 
-    def update(self, incident_id, data):
+    def update(self, incident_id, data, actor="panel"):
         with self._lock:
             item = self._items.get(incident_id)
             if item is None:
                 return None
-            if data.get("status") in INCIDENT_STATUSES:
+
+            if (
+                str(data.get("note") or "").strip()
+                and len(item["notes"]) >= MAX_INCIDENT_NOTES
+            ):
+                raise ValueError("Incident notları için saklama sınırına ulaşıldı")
+            if (
+                str(data.get("evidence") or "").strip()
+                and len(item["evidence"]) >= MAX_INCIDENT_EVIDENCE
+            ):
+                raise ValueError("Incident kanıtları için saklama sınırına ulaşıldı")
+
+            changes = {}
+            if data.get("status") in INCIDENT_STATUSES and data["status"] != item.get("status"):
+                changes["status"] = {"from": item.get("status"), "to": data["status"]}
                 item["status"] = data["status"]
             if "assignee" in data:
-                item["assignee"] = str(data["assignee"])[:100]
+                assignee = str(data["assignee"] or "").strip()[:100]
+                if assignee != item.get("assignee", ""):
+                    changes["assignee"] = {"from": item.get("assignee", ""), "to": assignee}
+                    item["assignee"] = assignee
             if "description" in data:
-                item["description"] = str(data["description"])[:5000]
+                description = str(data["description"] or "")[:5000]
+                if description != item.get("description", ""):
+                    changes["description"] = {"changed": True}
+                    item["description"] = description
             if "note" in data:
                 note = str(data["note"]).strip()[:2000]
                 if note:
-                    item["notes"].append({
+                    note_item = {
                         "text": note,
+                        "actor": str(actor or "panel")[:100],
                         "created_at": datetime.now().astimezone().isoformat(),
-                    })
-            item["updated_at"] = datetime.now().astimezone().isoformat()
-            self._save()
+                    }
+                    item["notes"].append(note_item)
+                    changes["note"] = {"added": True}
+            if "evidence" in data:
+                evidence = str(data["evidence"] or "").strip()[:2000]
+                if evidence:
+                    evidence_item = {
+                        "text": evidence,
+                        "actor": str(actor or "panel")[:100],
+                        "created_at": datetime.now().astimezone().isoformat(),
+                    }
+                    item["evidence"].append(evidence_item)
+                    changes["evidence"] = {"added": True}
+
+            if changes:
+                now = datetime.now().astimezone().isoformat()
+                item["updated_at"] = now
+                self._record_history(item, "updated", actor, changes)
+                self._save()
             return dict(item)

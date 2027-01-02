@@ -175,9 +175,16 @@ class TelemetryApiTests(unittest.TestCase):
 
     def test_live_brute_force_becomes_finding_and_notifies_panel(self):
         line = "Dec 30 12:00:00 host sshd[1]: Failed password for demo from 203.0.113.10 port 22 ssh2"
-        with mock.patch.object(web_app.broker, "publish") as publish:
+        with (
+            mock.patch.object(web_app.broker, "publish") as publish,
+            mock.patch.object(web_app.alert_webhook, "deliver") as deliver,
+        ):
             items = self._ingest(self._log_batch("ssh", [line] * 5))
-        publish.assert_called_once_with("telemetry_findings")
+        publish.assert_called_once()
+        self.assertEqual(publish.call_args.args, ("telemetry_findings",))
+        self.assertEqual(publish.call_args.kwargs["new_alerts"][0]["source"], "OpenSSH")
+        deliver.assert_called_once()
+        self.assertEqual(deliver.call_args.args[0][0]["source"], "OpenSSH")
         self.assertEqual(len(items), 1)
         self.assertEqual(
             (items[0]["type"], items[0]["ip"], items[0]["source"], items[0]["count"], items[0]["live"]),
@@ -384,6 +391,7 @@ class TelemetryApiTests(unittest.TestCase):
         ).json()["items"]
         self.assertEqual(len(filtered), 1)
         self.assertEqual(filtered[0]["alerts"][0]["type"], "connection_burst")
+        self.assertEqual(filtered[0]["alerts"][0]["source"], "Endpoint Telemetry")
 
     def test_network_state_changes_on_one_socket_do_not_trigger_burst(self):
         now = datetime.now(timezone.utc).isoformat()

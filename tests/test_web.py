@@ -19,6 +19,7 @@ from web.auth import AuthStore
 from web.bans import BanStore
 from web.events import EventBroker
 from web.incidents import IncidentStore
+from web.notifications import AlertWebhook, NotificationPreferences
 from web.ops import AuditStore, FeedbackStore, ModelRegistry
 from web.worker import WorkerAnalysisRunner, data_quality, train_feedback
 
@@ -58,12 +59,19 @@ class ApiTests(TemporaryDirectoryTest):
         self.addCleanup(audit_patcher.stop)
         for name, store in (
             ("incident_store", IncidentStore(self.directory / "incidents.json")),
+            ("notification_preferences", NotificationPreferences(self.directory / "notifications.json")),
             ("feedback_store", FeedbackStore(self.directory / "feedback.json")),
             ("model_registry", ModelRegistry(self.directory / "registry.json")),
         ):
             store_patcher = mock.patch.object(web_app, name, store)
             store_patcher.start()
             self.addCleanup(store_patcher.stop)
+        webhook_patcher = mock.patch.object(
+            web_app, "alert_webhook",
+            AlertWebhook("", web_app.notification_preferences),
+        )
+        webhook_patcher.start()
+        self.addCleanup(webhook_patcher.stop)
         self.client = TestClient(web_app.app, base_url="http://127.0.0.1")
         response = self.client.post(
             "/api/auth/login",
@@ -81,6 +89,77 @@ class ApiTests(TemporaryDirectoryTest):
         query = {"label": "expected", "log_type": "ssh", "message": "session opened"}
         self.assertEqual(self.client.post("/api/feedback", params=query).status_code, 200)
         self.assertEqual([item["message"] for item in web_app.runner._feedback()], ["session opened"])
+
+    def test_incident_workflow_persists_assignment_status_notes_evidence_and_history(self):
+        created = self.client.post(
+            "/api/incidents",
+            params={"title": "Credential attack", "address": "203.0.113.10"},
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        incident_id = created.json()["item"]["id"]
+        assigned = self.client.patch(
+            f"/api/incidents/{incident_id}",
+            params={"assignee": "operator"},
+        )
+        self.assertEqual(assigned.status_code, 200, assigned.text)
+        response = self.client.patch(
+            f"/api/incidents/{incident_id}",
+            json={
+                "status": "investigating",
+                "note": "Kaynak incelendi",
+                "evidence": "https://example.test/event/42",
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        item = response.json()["item"]
+        self.assertEqual((item["status"], item["assignee"]), ("investigating", "operator"))
+        self.assertEqual(item["notes"][0]["text"], "Kaynak incelendi")
+        self.assertEqual(item["evidence"][0]["text"], "https://example.test/event/42")
+        self.assertEqual(
+            [entry["action"] for entry in item["history"]],
+            ["created", "updated", "updated"],
+        )
+        persisted = self.client.get("/api/incidents").json()["items"][0]
+        self.assertEqual(persisted, item)
+
+    def test_incident_update_rejects_invalid_status_and_bounds_evidence(self):
+        created = self.client.post("/api/incidents", params={"title": "Test"}).json()["item"]
+        incident_id = created["id"]
+        self.assertEqual(
+            self.client.patch(f"/api/incidents/{incident_id}", params={"status": "unknown"}).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/incidents/{incident_id}",
+                json={"evidence": "x" * 2001},
+            ).status_code,
+            422,
+        )
+
+    def test_notification_preferences_are_persisted_and_webhook_requires_server_config(self):
+        response = self.client.put(
+            "/api/notifications/settings",
+            json={
+                "severities": ["critical"],
+                "sources": ["OpenSSH"],
+                "webhook_enabled": True,
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        response = self.client.put(
+            "/api/notifications/settings",
+            json={
+                "severities": ["critical"],
+                "sources": ["OpenSSH"],
+                "webhook_enabled": False,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        settings = self.client.get("/api/notifications/settings").json()
+        self.assertEqual(settings["severities"], ["critical"])
+        self.assertEqual(settings["sources"], ["OpenSSH"])
+        self.assertFalse(settings["webhook_configured"])
 
     def test_unmeasured_models_are_not_compared(self):
         measured = {"precision": 0.5, "recall": 0.5, "false_positive_rate": 0.1}

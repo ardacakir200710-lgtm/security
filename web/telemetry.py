@@ -186,6 +186,7 @@ def _normalize_record(record: Any) -> dict:
         process_name = _text(process_name, "process_name", 256, required=False) or None
 
     normalized.update({
+        "source": _text(record.get("source") or "Endpoint Telemetry", "source", 60),
         "protocol": protocol,
         **address_fields,
         "local_port": _port(record.get("local_port"), "local_port"),
@@ -455,7 +456,7 @@ class TelemetryStore:
             )
         self._changed_findings.clear()
 
-    def ingest_batch(self, body: Any) -> dict:
+    def ingest_batch(self, body: Any, *, include_new_alerts=False) -> dict:
         try:
             encoded_size = len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
         except (TypeError, ValueError):
@@ -489,11 +490,15 @@ class TelemetryStore:
                         if len(self._event_ids) >= MAX_SEEN_EVENT_IDS:
                             self._event_ids.popitem(last=False)
                         self._event_ids[event_key] = None
-        return {
+            new_alerts = list(self._alerts)[-alert_count:] if alert_count else []
+        result = {
             "accepted": accepted,
             "duplicates": len(normalized) - accepted,
             "alerts": alert_count,
         }
+        if include_new_alerts:
+            result["new_alerts"] = new_alerts
+        return result
 
     def _touch_agent(self, record, now):
         agent_id = record["agent_id"]
@@ -612,6 +617,7 @@ class TelemetryStore:
             entry = {
                 "event_type": "log_line",
                 "agent_id": record["agent_id"],
+                "source": record["source"],
                 "hostname": record["hostname"],
                 "os": record["os"],
                 "timestamp": event_time.isoformat(timespec="seconds"),
@@ -809,6 +815,7 @@ class TelemetryStore:
             "id": str(uuid4()),
             "agent_id": record["agent_id"],
             "hostname": record["hostname"],
+            "source": record["source"],
             "timestamp": timestamp.isoformat(timespec="seconds"),
             "type": alert_type,
             "severity": severity,

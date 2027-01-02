@@ -4,15 +4,15 @@ import hmac
 import json
 from datetime import datetime, timedelta, timezone
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from config import (
     ALLOWED_HOSTS, AUDIT_FILE, AUTH_DB_FILE, AUTH_SECRET_FILE, BANS_FILE,
-    FEEDBACK_FILE, INCIDENTS_FILE,
+    ALERT_WEBHOOK_URL, FEEDBACK_FILE, INCIDENTS_FILE, NOTIFICATIONS_FILE,
     JOURNALCTL_ENABLED, LIVE_LOG_FILES, LOG_MODE, LOG_SOURCES_FILE, MODEL_FILE,
     MODEL_REGISTRY_FILE, STATIC_DIR, TELEMETRY_API_KEY, TELEMETRY_DB_FILE,
     PANEL_COOKIE_SECURE,
@@ -24,6 +24,7 @@ from .bans import BanStore
 from .events import EventBroker
 from .live_logs import SOURCE_TITLES, default_source
 from .incidents import INCIDENT_STATUSES, IncidentStore
+from .notifications import AlertWebhook, NotificationPreferences
 from .ops import AuditStore, FeedbackStore, ModelRegistry
 from .security import protect_panel
 from .sources import LogSourceStore, SourceError
@@ -43,6 +44,8 @@ broker = EventBroker()
 ban_store = BanStore(BANS_FILE)
 incident_store = IncidentStore(INCIDENTS_FILE)
 audit_store = AuditStore(AUDIT_FILE)
+notification_preferences = NotificationPreferences(NOTIFICATIONS_FILE)
+alert_webhook = AlertWebhook(ALERT_WEBHOOK_URL, notification_preferences)
 feedback_store = FeedbackStore(FEEDBACK_FILE)
 model_registry = ModelRegistry(MODEL_REGISTRY_FILE)
 telemetry_store = TelemetryStore(TELEMETRY_DB_FILE)
@@ -102,6 +105,20 @@ class LogSourceInput(BaseModel):
     title: str
     log_type: str
     path: str
+
+
+class NotificationSettingsInput(BaseModel):
+    severities: list[str] = Field(max_length=4)
+    sources: list[str] = Field(max_length=100)
+    webhook_enabled: bool
+
+
+class IncidentUpdateInput(BaseModel):
+    status: str | None = Field(default=None, max_length=20)
+    assignee: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=5000)
+    note: str | None = Field(default=None, max_length=2000)
+    evidence: str | None = Field(default=None, max_length=2000)
 
 
 @app.get("/login")
@@ -225,6 +242,7 @@ async def analyze(retrain: bool = False):
 @app.post("/api/telemetry/ingest", status_code=202)
 async def ingest_telemetry(
     request: Request,
+    background_tasks: BackgroundTasks,
     x_api_key: str = Header(default="", alias="X-API-Key"),
 ):
     if not TELEMETRY_API_KEY:
@@ -250,12 +268,15 @@ async def ingest_telemetry(
         raise HTTPException(400, "Payload geçerli JSON değil") from exc
     previous_version = telemetry_store.findings_version
     try:
-        result = telemetry_store.ingest_batch(payload)
+        result = telemetry_store.ingest_batch(payload, include_new_alerts=True)
     except TelemetryError as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc
+    new_alerts = result.pop("new_alerts", [])
     # Şüpheli Davranışlar tablosu bu olayla yenilenir; normal satırlar olay üretmez.
-    if telemetry_store.findings_version != previous_version:
-        broker.publish("telemetry_findings")
+    if telemetry_store.findings_version != previous_version or new_alerts:
+        broker.publish("telemetry_findings", new_alerts=new_alerts)
+    if new_alerts:
+        background_tasks.add_task(alert_webhook.deliver, new_alerts)
     return result
 
 
@@ -418,6 +439,30 @@ def incidents():
     return {"count": len(items), "items": items}
 
 
+@app.get("/api/notifications/settings")
+def get_notification_settings():
+    return {
+        **notification_preferences.get(),
+        "webhook_configured": alert_webhook.configured,
+    }
+
+
+@app.put("/api/notifications/settings")
+def update_notification_settings(settings: NotificationSettingsInput):
+    if settings.webhook_enabled and not alert_webhook.configured:
+        raise HTTPException(400, "Webhook için SENTINEL_ALERT_WEBHOOK_URL ayarlanmalıdır")
+    try:
+        updated = notification_preferences.update(settings.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit_store.record("panel", "notification_preferences_update", "notifications", {
+        "severities": updated["severities"],
+        "sources": updated["sources"],
+        "webhook_enabled": updated["webhook_enabled"],
+    })
+    return {**updated, "webhook_configured": alert_webhook.configured}
+
+
 @app.post("/api/incidents", status_code=201)
 def create_incident(
     title: str = Query(..., max_length=200),
@@ -442,22 +487,38 @@ def create_incident(
         "risk_score": risk_score,
         "address": address,
         "mitre": mitre_items,
-    })
+    }, actor="panel")
     audit_store.record("panel", "incident_create", item["id"], {"title": item["title"]})
     return {"accepted": True, "item": item}
 
 
 @app.patch("/api/incidents/{incident_id}")
-def update_incident(incident_id: str, status: str = Query(None), assignee: str = Query(None),
-                    description: str = Query(None), note: str = Query(None)):
+def update_incident(incident_id: str, payload: IncidentUpdateInput = Body(None),
+                    status: str = Query(None), assignee: str = Query(None),
+                    description: str = Query(None), note: str = Query(None),
+                    evidence: str = Query(None, max_length=2000)):
+    update_data = payload.model_dump(exclude_unset=True) if payload else {}
+    update_data.update({
+        key: value for key, value in {
+            "status": status,
+            "assignee": assignee,
+            "description": description,
+            "note": note,
+            "evidence": evidence,
+        }.items() if value is not None and key not in update_data
+    })
+    update_data = {key: value for key, value in update_data.items() if value is not None}
+    status = update_data.get("status")
     if status is not None and status not in INCIDENT_STATUSES:
         raise HTTPException(400, "Geçersiz incident durumu")
-    item = incident_store.update(incident_id, {
-        "status": status,
-        "assignee": assignee,
-        "description": description,
-        "note": note,
-    })
+    try:
+        item = incident_store.update(
+            incident_id,
+            update_data,
+            actor="panel",
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     if item is None:
         raise HTTPException(404, "Incident bulunamadı")
     audit_store.record("panel", "incident_update", incident_id, {
