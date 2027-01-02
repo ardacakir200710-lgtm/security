@@ -25,18 +25,29 @@
       + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
   }
 
-  // Sunucu zamanları UTC gönderir; brute-force grafiği ve aktivite tablosu yerel saati gösterir.
+  function localizeIntervals(intervals) {
+    return intervals?.map(({ start, minutes, count }) => {
+      const end = new Date(new Date(start).getTime() + (minutes - 1) * 60000);
+      return {
+        interval: `${formatLocalTimestamp(start).slice(0, 16)} - ${formatLocalTimestamp(end).slice(11, 16)}`,
+        count,
+      };
+    });
+  }
+
+  function historyIntervals(item) {
+    return item.history_by_interval?.length
+      ? item.history_by_interval
+      : item.attempts_by_interval || [];
+  }
+
+  // Sunucu zamanları UTC gönderir; grafikler ve aktivite tablosu yerel saati gösterir.
   function localizeFinding(item) {
     return {
       ...item,
       timestamp: formatLocalTimestamp(item.timestamp),
-      attempts_by_interval: item.attempts_by_interval?.map(({ start, minutes, count }) => {
-        const end = new Date(new Date(start).getTime() + (minutes - 1) * 60000);
-        return {
-          interval: `${formatLocalTimestamp(start).slice(0, 16)} - ${formatLocalTimestamp(end).slice(11, 16)}`,
-          count,
-        };
-      }),
+      attempts_by_interval: localizeIntervals(item.attempts_by_interval),
+      history_by_interval: localizeIntervals(item.history_by_interval),
       activities: item.activities?.map(activity => ({
         ...activity,
         timestamp: formatLocalTimestamp(activity.timestamp),
@@ -579,7 +590,8 @@
       h("div", { className: "metrics" }, cards));
   }
 
-  function AttemptChart(intervals) {
+  function AttemptChart({ intervals, finding }) {
+    const [hoveredIndex, setHoveredIndex] = useState(null);
     const ordered = [...intervals].sort((left, right) => left.interval.localeCompare(right.interval));
     const width = 640;
     const height = 250;
@@ -598,36 +610,83 @@
       const y = bottom - item.count / maxAttempts * (bottom - top);
       return { ...item, x, y };
     });
+    const labelStep = Math.max(1, Math.ceil((points.length - 1) / 4));
+    const labelIndexes = new Set([0, points.length - 1]);
+    for (let index = labelStep; index < points.length - 1; index += labelStep) {
+      labelIndexes.add(index);
+    }
     const yTicks = [...new Set([0, 0.25, 0.5, 0.75, 1].map(fraction => Math.round(maxAttempts * fraction)))];
+    const hoveredPoint = hoveredIndex === null ? null : points[hoveredIndex];
+    const tooltipRows = hoveredPoint && [
+      ["Saldırı türü", finding.type],
+      ["Kaynak", finding.source],
+      ["Servis", finding.service],
+      ["Önem", finding.severity],
+      ["IP / adres", finding.ip || finding.remote_host],
+      ["Zaman aralığı", hoveredPoint.interval],
+      ["Bu aralıktaki kayıt", hoveredPoint.count],
+      ["Toplam kayıt", finding.count],
+      ["Log", finding.message],
+    ].filter(([, value]) => value !== null && value !== undefined && String(value).trim());
     return h("div", { className: "attempt-timeline" },
-      h("strong", null, "En yoğun 5 dakikalık aralıklar"),
-      h("p", { className: "attempt-chart-caption" }, "X: zaman · Y: deneme sayısı"),
+      h("strong", null, "Geçmiş davranışlar · 5 dakikalık aralıklar"),
+      h("p", { className: "attempt-chart-caption" }, "X: zaman · Y: kayıt sayısı"),
       h("div", { className: "attempt-chart-scroll" },
-        h("svg", {
-          className: "attempt-chart",
-          viewBox: `0 0 ${width} ${height}`,
-          role: "img",
-          "aria-label": "Beş dakikalık aralıklara göre başarısız giriş denemeleri çizgi grafiği",
-        },
-        ...yTicks.map(value => {
-          const y = bottom - value / maxAttempts * (bottom - top);
-          return h("g", { key: `tick-${value}` },
-            h("line", { className: "attempt-chart-grid", x1: left, y1: y, x2: right, y2: y }),
-            h("text", { x: left - 9, y: y + 4, textAnchor: "end" }, value));
-        }),
-        h("line", { className: "attempt-chart-axis", x1: left, y1: top, x2: left, y2: bottom }),
-        h("line", { className: "attempt-chart-axis", x1: left, y1: bottom, x2: right, y2: bottom }),
-        h("polyline", {
-          className: "attempt-chart-line",
-          fill: "none",
-          points: points.map(point => `${point.x},${point.y}`).join(" "),
-        }),
-        ...points.flatMap(point => [
-          h("circle", { className: "attempt-chart-point", key: `point-${point.interval}`, cx: point.x, cy: point.y, r: 4 },
-            h("title", null, `${point.interval}: ${point.count} deneme`)),
-          h("text", { className: "attempt-chart-x-label", key: `label-${point.interval}`, x: point.x, y: bottom + 20, textAnchor: "middle" },
-            point.interval.slice(11, 16)),
-        ]))));
+        h("div", { className: "attempt-chart-stage" },
+          h("svg", {
+            className: "attempt-chart",
+            viewBox: `0 0 ${width} ${height}`,
+            role: "group",
+            "aria-label": "Geçmiş beş dakikalık aralıklara göre davranış kayıtları çizgi grafiği",
+          },
+          ...yTicks.map(value => {
+            const y = bottom - value / maxAttempts * (bottom - top);
+            return h("g", { key: `tick-${value}` },
+              h("line", { className: "attempt-chart-grid", x1: left, y1: y, x2: right, y2: y }),
+              h("text", { x: left - 9, y: y + 4, textAnchor: "end" }, value));
+          }),
+          h("line", { className: "attempt-chart-axis", x1: left, y1: top, x2: left, y2: bottom }),
+          h("line", { className: "attempt-chart-axis", x1: left, y1: bottom, x2: right, y2: bottom }),
+          h("polyline", {
+            className: "attempt-chart-line",
+            fill: "none",
+            points: points.map(point => `${point.x},${point.y}`).join(" "),
+          }),
+          ...points.flatMap((point, index) => [
+            h("g", {
+              key: `point-${point.interval}`,
+              onMouseEnter: () => setHoveredIndex(index),
+              onMouseLeave: () => setHoveredIndex(null),
+            },
+            h("circle", {
+              className: "attempt-chart-hitarea",
+              cx: point.x,
+              cy: point.y,
+              r: 9,
+              tabIndex: 0,
+              role: "button",
+              "aria-label": `${finding.type}, ${point.interval}, ${point.count} kayıt`,
+              onFocus: () => setHoveredIndex(index),
+              onBlur: () => setHoveredIndex(null),
+            }),
+            h("circle", { className: "attempt-chart-point", cx: point.x, cy: point.y, r: 4 })),
+            labelIndexes.has(index) && h("text", {
+              className: "attempt-chart-x-label",
+              key: `label-${point.interval}`,
+              x: point.x,
+              y: bottom + 20,
+              textAnchor: "middle",
+            }, point.interval.slice(5, 16)),
+          ])),
+          hoveredPoint && h("div", {
+            className: "attempt-chart-tooltip",
+            role: "tooltip",
+            style: {
+              left: `${Math.min(74, Math.max(26, hoveredPoint.x / width * 100))}%`,
+              top: `${Math.min(32, Math.max(4, hoveredPoint.y / height * 100 - 18))}%`,
+            },
+          }, tooltipRows.map(([label, value]) => h("div", { key: label },
+            h("strong", null, `${label}: `), String(value)))))));
   }
 
   function DetailsDrawer({ report, onClose, onBanned, onChanged, bannedAddresses, recommendation, closing }) {
@@ -706,7 +765,10 @@
               h("div", { className: "detail" }, h("small", null, "Son bulgu"), h("strong", null, item.timestamp)),
               item.attempts_by_interval?.length > 0 && h("div", { className: "detail" },
                 h("small", null, "Toplam başarısız giriş"), h("strong", null, item.count))),
-            item.attempts_by_interval?.length > 0 && AttemptChart(item.attempts_by_interval),
+            historyIntervals(item).length > 0 && h(AttemptChart, {
+              intervals: historyIntervals(item),
+              finding: item,
+            }),
             item.activities?.length > 0 && h("div", { className: "activity-table-section" },
               h("button", {
                 className: "button",
@@ -820,6 +882,12 @@
     }, [theme]);
 
     useEffect(() => {
+      if (!toast) return undefined;
+      const timer = window.setTimeout(() => setToast(""), 4000);
+      return () => window.clearTimeout(timer);
+    }, [toast]);
+
+    useEffect(() => {
       localStorage.setItem("sentinel-hidden-columns", JSON.stringify(hiddenColumns));
     }, [hiddenColumns]);
 
@@ -931,6 +999,10 @@
           setAnalysisProgress(Math.min(100, Math.round(counts.done / counts.total * 100)));
         }
         if (data.type === "analysis_complete") loadStatus();
+        if (data.type === "analysis_error") {
+          setToast(`ML analizi başarısız: ${data.error}`);
+          loadStatus();
+        }
         if (data.type === "analysis_complete" || data.type === "analysis_error") {
           setAnalysisProgress(100);
           window.setTimeout(() => setAnalysisRunning(false), 450);
@@ -1207,16 +1279,6 @@
           " SİMÜLASYON etiketli kaynakların kayıtları sentetiktir. Eklediğiniz kaynaklar gerçek dosyaları izler; "
             + "simülatörü kapatmak için SENTINEL_LOG_MODE=system ile başlatın."),
         h(LogSources, { sources: logSources, onChanged: loadSources, onMessage: setToast }),
-        h(OverviewLiveLogs, { onOpenTelemetry: () => setPage("telemetry") }),
-        h("section", { className: "dashboard-grid" },
-          BarChart("Kaynaklara Göre Şüpheli Davranış", reportSources.map(title => ({
-            label: title,
-            value: reports.filter(report => report.entries.some(item => item.source === title)).length,
-          }))),
-          BarChart("Önem Dağılımı", ["critical", "high", "medium", "low"].map(label => ({
-            label,
-            value: reports.filter(report => report.severity === label).length,
-          })))),
         Panel("Şüpheli Davranışlar", "Canlı log bulguları · yeni bulgular anında eklenir",
           h("div", null,
             filterControls,
@@ -1226,7 +1288,17 @@
               h("button", { className: "button", disabled: pageNumber === 1, onClick: () => setPageNumber(pageNumber - 1) }, "Önceki"),
               h("span", null, `${pageNumber} / ${pageCount}`),
               h("button", { className: "button", disabled: pageNumber === pageCount, onClick: () => setPageNumber(pageNumber + 1) }, "Sonraki"))),
-          h("span", { className: "badge" }, `${filteredReports.length} RAPOR`)));
+          h("span", { className: "badge" }, `${filteredReports.length} RAPOR`)),
+        h(OverviewLiveLogs, { onOpenTelemetry: () => setPage("telemetry") }),
+        h("section", { className: "dashboard-grid" },
+          BarChart("Kaynaklara Göre Şüpheli Davranış", reportSources.map(title => ({
+            label: title,
+            value: reports.filter(report => report.entries.some(item => item.source === title)).length,
+          }))),
+          BarChart("Önem Dağılımı", ["critical", "high", "medium", "low"].map(label => ({
+            label,
+            value: reports.filter(report => report.severity === label).length,
+          })))));
     } else if (page === "telemetry") {
       content = h(TelemetryPage);
     } else if (page === "incidents") {
@@ -1282,9 +1354,17 @@
       content = h("div", null,
         anomalySummary,
         Panel("Kaynaklara Göre Eğitim", "Yeterli canlı kaydı olmayan kaynak için ML önerisi üretilmez",
-          h("div", { className: "audit-list" }, trainingRows.length
-            ? trainingRows
-            : h("div", { className: "empty" }, "Genel Bakış'tan ML analizini başlatın"))),
+          h("div", null,
+            status.analysis_error && h("div", { className: "telemetry-error", role: "alert" },
+              `Son analiz başarısız: ${status.analysis_error}`),
+            h("div", { className: "audit-list" }, trainingRows.length
+              ? trainingRows
+              : h("div", { className: "empty" }, "Kaynak eğitim durumunu görmek için ML kaynak analizini başlatın."))),
+          h("button", {
+            className: "button",
+            disabled: analysisRunning,
+            onClick: analyze,
+          }, analysisRunning ? "ML analizi sürüyor…" : "Kaynak ML Analizini Başlat")),
         Panel("Model Kayıtları", "Versiyon ve Precision / Recall / false-positive kayıtları",
           h("div", { className: "audit-list" }, modelRows)),
         Panel("ML Anomali Tahminleri", "IsolationForest tarafından bulunan nadir davranışlar",
@@ -1371,7 +1451,12 @@
         recommendation: selectedReport && recommendationByIp.get(selectedReport.address),
         closing: modalClosing,
       }),
-      toast ? h("div", { className: "toast show", onClick: () => setToast("") }, toast) : null);
+      toast ? h("button", {
+        type: "button",
+        className: "toast show",
+        onClick: () => setToast(""),
+        "aria-label": "Bildirimi kapat",
+      }, toast) : null);
   }
 
   ReactDOM.createRoot(document.getElementById("root")).render(h(App));

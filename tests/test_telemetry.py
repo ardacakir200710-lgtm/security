@@ -1,3 +1,5 @@
+import json
+import sqlite3
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -196,6 +198,65 @@ class TelemetryApiTests(unittest.TestCase):
         # İç ağ adresi bulgu olarak görünür ama banlanması önerilmez; ML analizi gerekmez.
         recommendation, = result["ban_recommendations"]
         self.assertEqual((recommendation["ip"], recommendation["confirmed"]), ("8.8.8.8", True))
+
+    def test_brute_force_chart_includes_all_stored_historical_intervals(self):
+        lines = [
+            f"Dec 30 12:{minute + 1:02}:{second:02} host sshd[1]: Failed password for user{second} "
+            f"from 8.8.8.8 port 22 ssh2"
+            for minute in range(0, 30, 5)
+            for second in range(6)
+        ]
+        self._ingest([{**item, "utc_offset_minutes": 0} for item in self._log_batch("ssh", lines)])
+        findings = self.client.get("/api/telemetry/findings").json()["items"]
+        finding, = [item for item in findings if item["ip"] == "8.8.8.8"]
+        self.assertEqual(
+            [item["start"][11:16] for item in finding["attempts_by_interval"]],
+            ["12:00", "12:05", "12:10", "12:15", "12:20", "12:25"],
+        )
+
+    def test_other_finding_types_have_history_and_restore_it_after_restart(self):
+        lines = [
+            "2016-09-28 04:30:30, Info  SEC  Audit Failure Source Network Address: 1.2.3.4",
+            "2016-09-28 04:35:30, Info  SEC  Audit Failure Source Network Address: 1.2.3.4",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "telemetry.sqlite3"
+            store = TelemetryStore(database)
+            try:
+                store.ingest_batch(self._log_batch("windows", lines))
+                finding, = store.findings()["items"]
+                self.assertEqual(finding["type"], "windows_audit_failure")
+                intervals = [
+                    datetime.fromisoformat(item["start"])
+                    for item in finding["history_by_interval"]
+                ]
+                self.assertEqual(len(intervals), 2)
+                self.assertEqual(intervals[1] - intervals[0], timedelta(minutes=5))
+            finally:
+                store.close()
+
+            with sqlite3.connect(database) as connection:
+                key, raw_finding = connection.execute(
+                    "SELECT finding_key, finding_json FROM telemetry_findings",
+                ).fetchone()
+                old_finding = json.loads(raw_finding)
+                old_finding.pop("history")
+                connection.execute(
+                    "UPDATE telemetry_findings SET finding_json = ? WHERE finding_key = ?",
+                    (json.dumps(old_finding), key),
+                )
+
+            restored_store = TelemetryStore(database)
+            try:
+                finding, = restored_store.findings()["items"]
+                intervals = [
+                    datetime.fromisoformat(item["start"])
+                    for item in finding["history_by_interval"]
+                ]
+                self.assertEqual(len(intervals), 2)
+                self.assertEqual(intervals[1] - intervals[0], timedelta(minutes=5))
+            finally:
+                restored_store.close()
 
     def test_mistyped_password_is_not_reported_and_pam_line_is_not_duplicated(self):
         prefix = "Dec 30 12:00:00 host sshd[1]: "

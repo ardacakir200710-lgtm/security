@@ -27,10 +27,9 @@ MAX_AGENTS = 250
 MAX_NETWORK_KEYS = 5000
 MAX_FIRED_KEYS = 2000
 MAX_FINDINGS = 500
-# Brute-force bulgusunun detayında saklanan en fazla deneme ve 5 dakikalık aralık sayısı.
+# Detay grafiğinde saklanan en fazla 24 saatlik beş dakikalık aralık sayısı.
 MAX_ACTIVITIES = 50
-MAX_ATTEMPT_INTERVALS = 288
-TOP_ATTEMPT_INTERVALS = 5
+MAX_HISTORY_INTERVALS = 288
 ATTEMPT_INTERVAL_MINUTES = 5
 # Artırılınca _migrate_database eski kayıtları bir kez yeni biçime çevirir.
 SCHEMA_VERSION = 1
@@ -316,10 +315,14 @@ class TelemetryStore:
                 "SELECT COALESCE(SUM(event_weight), 0) FROM telemetry_events",
             ).fetchone()[0]
             rows = self._db.execute(
-                "SELECT event_json FROM telemetry_events ORDER BY id DESC LIMIT ?",
+                "SELECT event_json, event_weight FROM telemetry_events ORDER BY id DESC LIMIT ?",
                 (MAX_EVENT_RECORDS,),
             ).fetchall()
-            self._events.extend(json.loads(row[0]) for row in reversed(rows))
+            persisted_events = [
+                (json.loads(event_json), event_weight)
+                for event_json, event_weight in reversed(rows)
+            ]
+            self._events.extend(event for event, _ in persisted_events)
 
             self._total_alerts = self._db.execute(
                 "SELECT COUNT(*) FROM telemetry_alerts",
@@ -346,6 +349,7 @@ class TelemetryStore:
             for key, finding_json, order in rows:
                 self._findings[tuple(json.loads(key))] = json.loads(finding_json)
                 self._finding_sequence = max(self._finding_sequence, order)
+            self._restore_finding_history(persisted_events)
 
             rows = self._db.execute(
                 "SELECT agent_id, event_id FROM telemetry_events "
@@ -358,6 +362,43 @@ class TelemetryStore:
                 "SELECT value FROM telemetry_metadata WHERE key = 'last_updated'",
             ).fetchone()
             self._last_updated = metadata[0] if metadata else None
+
+    def _restore_finding_history(self, events):
+        """Önceki sürümlerde saklanan bulgulara yakın geçmişi olay kayıtlarından kurar."""
+        missing = {
+            key for key, finding in self._findings.items()
+            if key[3] != "failed_login" and "history" not in finding
+        }
+        changed = set()
+        for event, weight in events:
+            if not missing or event.get("event_type") != "log_line":
+                continue
+            parsed = parse_line(event["log_type"], event.get("line", ""))
+            if parsed is None:
+                continue
+
+            source = event.get("source") or default_source(event["log_type"])
+            address = parsed.get("ip") or parsed.get("remote_host")
+            keys = set()
+            parsed_event = parsed.get("event")
+            if is_suspicious(parsed_event):
+                event_type = "failed_login" if parsed_event in FAILED_EVENTS else parsed_event
+                keys.add((event["agent_id"], source, address, event_type))
+            for alert in event.get("alerts", []):
+                keys.add((
+                    event["agent_id"], source,
+                    alert.get("ip") or address, alert["type"],
+                ))
+
+            event_time = datetime.fromisoformat(event["timestamp"])
+            for key in keys & missing:
+                self._record_interval(self._findings[key], "history", event_time, weight)
+                changed.add(key)
+
+        if changed:
+            self._changed_findings.update((key, None) for key in changed)
+            with self._db:
+                self._persist_changed_findings()
 
     def close(self):
         with self._lock:
@@ -652,14 +693,7 @@ class TelemetryStore:
     @staticmethod
     def _record_attempt(finding, parsed, event_time, repeat):
         """Brute-force detayındaki grafik ve aktivite tablosu için denemeyi saklar."""
-        start = event_time.replace(
-            minute=event_time.minute // ATTEMPT_INTERVAL_MINUTES * ATTEMPT_INTERVAL_MINUTES,
-            second=0, microsecond=0,
-        ).isoformat()
-        attempts = finding.setdefault("attempts", {})
-        attempts[start] = attempts.get(start, 0) + repeat
-        if len(attempts) > MAX_ATTEMPT_INTERVALS:
-            del attempts[min(attempts)]
+        TelemetryStore._record_interval(finding, "attempts", event_time, repeat)
         activities = finding.setdefault("activities", [])
         activities.append({
             "timestamp": event_time.isoformat(timespec="seconds"),
@@ -668,6 +702,17 @@ class TelemetryStore:
             "message": str(parsed.get("message") or "")[:300],
         })
         del activities[:-MAX_ACTIVITIES]
+
+    @staticmethod
+    def _record_interval(finding, field, event_time, repeat):
+        start = event_time.replace(
+            minute=event_time.minute // ATTEMPT_INTERVAL_MINUTES * ATTEMPT_INTERVAL_MINUTES,
+            second=0, microsecond=0,
+        ).isoformat()
+        intervals = finding.setdefault(field, {})
+        intervals[start] = intervals.get(start, 0) + repeat
+        if len(intervals) > MAX_HISTORY_INTERVALS:
+            del intervals[min(intervals)]
 
     def _touch_finding(self, record, event_type, parsed, address, event_time, message, **extra):
         key = (record["agent_id"], record["source"], address, event_type)
@@ -698,6 +743,8 @@ class TelemetryStore:
             "message": str(message)[:1000],
             **extra,
         })
+        if event_type != "failed_login":
+            self._record_interval(finding, "history", event_time, parsed.get("repeat", 1))
         self._findings.move_to_end(key)
         self._findings_version += 1
         self._changed_findings[key] = None
@@ -736,12 +783,14 @@ class TelemetryStore:
                     base_severity, item["count"], reliability_title, len(related),
                 )
             attempts, activities = item.pop("attempts"), item.pop("activities")
+            history = attempts if key[3] == "failed_login" else item.pop("history", {})
+            item["history_by_interval"] = [
+                {"start": start, "minutes": ATTEMPT_INTERVAL_MINUTES, "count": count}
+                for start, count in sorted(history.items())
+            ]
+            if key[3] == "failed_login":
+                item["attempts_by_interval"] = item["history_by_interval"]
             if item["type"] == "BRUTE_FORCE":
-                busiest = sorted(attempts.items(), key=lambda entry: (-entry[1], entry[0]))
-                item["attempts_by_interval"] = [
-                    {"start": start, "minutes": ATTEMPT_INTERVAL_MINUTES, "count": count}
-                    for start, count in busiest[:TOP_ATTEMPT_INTERVALS]
-                ]
                 item["activities"] = sorted(activities, key=lambda activity: activity["timestamp"])
                 # İç ağ adreslerini banlamak kendi sistemlerimizi keser.
                 if is_public_ip(item["ip"]):
