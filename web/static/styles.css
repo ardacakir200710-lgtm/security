@@ -300,6 +300,7 @@ main { min-width: 0; padding: 28px 30px 44px; }
 .ban-list { max-height: 280px; overflow: auto; padding: 10px 14px; }
 .recommendation-list:not(:empty) { max-height: 300px; overflow: auto; padding: 10px 14px; border-bottom: 1px solid var(--border); }
 .recommendation-list h3 { margin: 0 0 4px; color: var(--amber); font-size: 12px; }
+.recommend-tag.recommend-tag-review { color: var(--amber); border-color: rgba(246, 196, 83, .4); }
 .recommend-tag { display: inline-block; margin-left: 8px; padding: 2px 7px; color: var(--red); border: 1px solid rgba(251, 113, 133, .4); border-radius: 99px; font: 800 9px var(--font); letter-spacing: .05em; }
 .reason-list { margin: 6px 0 0; padding-left: 18px; }
 .ban-row { padding: 11px 0; border-bottom: 1px solid #1d3048; animation: fade .25s ease both; }

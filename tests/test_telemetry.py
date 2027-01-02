@@ -287,8 +287,25 @@ class TelemetryApiTests(unittest.TestCase):
         lines = [f"Dec 30 {hour:02}:00:00 host sshd[1]: Failed password for bob from 203.0.113.10 port 22 ssh2"
                  for hour in range(10)]
         items = self._ingest(self._log_batch("ssh", lines))
-        self.assertEqual([item["type"] for item in items], ["failed_login"])
-        self.assertEqual(self.client.get("/api/telemetry/summary").json()["telemetry_alerts"], 0)
+        # Hızlı brute-force değildir; 10 denemeye ulaştığı için yavaş brute-force sayılır.
+        self.assertEqual({item["type"] for item in items}, {"failed_login", "slow_brute_force"})
+        self.assertEqual(self.client.get("/api/telemetry/summary").json()["telemetry_alerts"], 1)
+
+    def test_slow_brute_force_continues_after_restart_and_recommends_ban(self):
+        lines = [f"Dec 30 {hour:02}:00:00 host sshd[1]: Failed password for bob from 8.8.8.8 port 22 ssh2"
+                 for hour in range(10)]
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "telemetry.sqlite3"
+            store = TelemetryStore(database)
+            store.ingest_batch(self._log_batch("ssh", lines[:9]))
+            self.assertEqual(store.findings()["ban_recommendations"], [])
+            store.close()
+            store = TelemetryStore(database)
+            self.addCleanup(store.close)
+            store.ingest_batch(self._log_batch("ssh", lines[9:]))
+            recommendation, = store.findings()["ban_recommendations"]
+            self.assertEqual((recommendation["ip"], recommendation["confirmed"]), ("8.8.8.8", True))
+            self.assertIn("24 saatte 10 başarısız giriş", recommendation["reasons"][0])
 
     def test_line_time_is_converted_with_agent_offset(self):
         def times(log_type, line, **extra):

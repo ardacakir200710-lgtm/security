@@ -93,16 +93,25 @@
     const byIp = new Map();
     recommendations.forEach(item => {
       if (bannedAddresses.has(item.ip)) return;
-      const current = byIp.get(item.ip) || { ip: item.ip, confirmed: false, score: 0, reasons: [] };
+      const current = byIp.get(item.ip) || { ip: item.ip, confirmed: false, ml: false, score: 0, reasons: [] };
       byIp.set(item.ip, {
         ip: item.ip,
         confirmed: current.confirmed || item.confirmed,
+        ml: current.ml || !item.confirmed,
         score: Math.max(current.score, item.score),
         reasons: [...current.reasons, ...item.reasons],
       });
     });
     return [...byIp.values()].sort((left, right) =>
-      Number(right.confirmed) - Number(left.confirmed) || right.score - left.score);
+      Number(right.confirmed) - Number(left.confirmed)
+      || Number(right.ml) - Number(left.ml) || right.score - left.score);
+  }
+
+  // Yalnızca ML'in işaretlediği adres banlanmadan önce incelenmelidir.
+  function recommendationLevel(item) {
+    if (item.confirmed && item.ml) return { label: "Kural + ML · Yüksek güven", severity: "critical" };
+    if (item.confirmed) return { label: "Kural · Kesin eşik", severity: "high" };
+    return { label: "Yalnızca ML · İncele", severity: "medium" };
   }
 
   function formatMetrics(metrics) {
@@ -810,7 +819,7 @@
           h("strong", null, "İşlemler"),
           h("p", null, report.address),
           recommendation && h("div", null,
-            h("strong", null, "Ban önerilme nedenleri"),
+            h("strong", null, recommendation.confirmed ? "Ban önerilme nedenleri" : "İnceleme nedenleri (ban için kural kanıtı yok)"),
             h("ul", { className: "reason-list" },
               recommendation.reasons.map((reason, index) => h("li", { key: index }, reason))))),
         h("div", { className: "drawer-actions" },
@@ -1353,7 +1362,9 @@
       const reportCell = (report, key) => {
         if (key === "address") {
           return h("td", { key, className: "ip" }, report.address,
-            recommendationByIp.has(report.address) && h("span", { className: "recommend-tag report-tag" }, "BAN ÖNERİLİYOR"));
+            recommendationByIp.has(report.address) && h("span", {
+              className: `recommend-tag report-tag${recommendationByIp.get(report.address).confirmed ? "" : " recommend-tag-review"}`,
+            }, recommendationByIp.get(report.address).confirmed ? "BAN ÖNERİLİYOR" : "İNCELE"));
         }
         if (key === "summary") return h("td", { key, className: "event-name", title: report.summary }, report.summary);
         if (key === "severity") {
@@ -1695,8 +1706,8 @@
           h("div", null,
             h("span", null,
               h("strong", { className: "ip" }, item.ip),
-              h("span", { className: `severity-badge severity-${item.confirmed ? "critical" : "medium"} recommendation-kind` },
-                item.confirmed ? "Kural" : "ML")),
+              h("span", { className: `severity-badge severity-${recommendationLevel(item).severity} recommendation-kind` },
+                recommendationLevel(item).label)),
             h("button", { className: "button button-danger", onClick: () => banRecommended(item) }, "Banla")),
           h("ul", { className: "reason-list" },
             item.reasons.map((reason, index) => h("li", { key: index }, reason)))));
@@ -1725,7 +1736,7 @@
             h("p", { className: "page-description" }, "Banlı IP kayıtları ve kaldırma işlemleri")),
           h("button", { className: "button", onClick: loadBans }, "Yenile")),
         h("div", { className: "ban-recommendations" },
-          Panel("Ban Önerileri", "Önce canlı kural bulguları, sonra son ML analizinde skoru yüksek olanlar",
+          Panel("Ban Önerileri", "Kural bulguları önce gelir; yalnızca ML'in işaretledikleri incelenmelidir",
             h("div", { className: "ban-list" }, recommendationRows.length
               ? recommendationRows
               : h("div", { className: "empty" }, "Bekleyen öneri yok")),

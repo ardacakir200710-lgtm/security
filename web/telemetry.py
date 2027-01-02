@@ -10,7 +10,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from detector import FAILED_EVENTS, Detector, is_suspicious, mitre_for_event
+from detector import (
+    BAN_EVENTS, FAILED_EVENTS, LOGIN_HISTORY_EVENTS, Detector, is_suspicious, mitre_for_event,
+)
 from ip_utils import is_bannable_ip, is_public_ip, normalize_ip
 from parser import parse_line
 from parser.parser import PARSERS, timestamp_is_utc
@@ -351,6 +353,7 @@ class TelemetryStore:
                 self._findings[tuple(json.loads(key))] = json.loads(finding_json)
                 self._finding_sequence = max(self._finding_sequence, order)
             self._restore_finding_history(persisted_events)
+            self._restore_login_history(persisted_events)
 
             rows = self._db.execute(
                 "SELECT agent_id, event_id FROM telemetry_events "
@@ -400,6 +403,16 @@ class TelemetryStore:
             self._changed_findings.update((key, None) for key in changed)
             with self._db:
                 self._persist_changed_findings()
+
+    def _restore_login_history(self, events):
+        """24 saatlik giriş kuralları sunucu yeniden başlayınca sıfırdan saymaz."""
+        for event, _ in events:
+            if event.get("event_name") not in LOGIN_HISTORY_EVENTS:
+                continue
+            parsed = parse_line(event["log_type"], event.get("line", ""))
+            if parsed:
+                timestamp = datetime.fromisoformat(event["timestamp"]).replace(tzinfo=None)
+                self._detector_for(event["agent_id"]).remember_login({**parsed, "timestamp": timestamp})
 
     def close(self):
         with self._lock:
@@ -521,12 +534,14 @@ class TelemetryStore:
         })
         self._agents.move_to_end(agent_id)
         self._agent_sequence += 1
+        return agent, self._detector_for(agent_id)
+
+    def _detector_for(self, agent_id):
         detector = self._detectors.get(agent_id)
         if detector is None:
-            detector = Detector(state_limit=1024)
-            self._detectors[agent_id] = detector
+            detector = self._detectors[agent_id] = Detector(state_limit=1024)
         self._detectors.move_to_end(agent_id)
-        return agent, detector
+        return detector
 
     def _ingest_one(self, record):
         now = datetime.now(timezone.utc)
@@ -769,6 +784,7 @@ class TelemetryStore:
                     **finding,
                     "attempts": dict(finding.get("attempts", {})),
                     "activities": list(finding.get("activities", [])),
+                    **({"history": dict(finding["history"])} if "history" in finding else {}),
                 })
                 for key, finding in reversed(self._findings.items())
             ]
@@ -798,15 +814,16 @@ class TelemetryStore:
                 item["attempts_by_interval"] = item["history_by_interval"]
             if item["type"] == "BRUTE_FORCE":
                 item["activities"] = sorted(activities, key=lambda activity: activity["timestamp"])
-                # İç ağ adreslerini banlamak kendi sistemlerimizi keser.
-                if is_public_ip(item["ip"]):
-                    recommendations.append({
-                        "ip": item["ip"], "confirmed": True, "score": 0.0,
-                        "reasons": [
-                            f"Brute-force ({item['source']}): {item['window_seconds']} sn içinde "
-                            f"{item['attempts_in_window']} deneme",
-                        ],
-                    })
+            # İç ağ adreslerini banlamak kendi sistemlerimizi keser.
+            if item["type"] in BAN_EVENTS and is_public_ip(item["ip"]):
+                reason = (
+                    f"Brute-force ({item['source']}): {item['window_seconds']} sn içinde "
+                    f"{item['attempts_in_window']} deneme"
+                    if item["type"] == "BRUTE_FORCE" else f"{item['message']} ({item['source']})"
+                )
+                recommendations.append({
+                    "ip": item["ip"], "confirmed": True, "score": 0.0, "reasons": [reason],
+                })
             items.append(item)
         return {"count": len(items), "items": items, "ban_recommendations": recommendations}
 

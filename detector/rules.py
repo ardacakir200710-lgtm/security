@@ -12,6 +12,13 @@ from ip_utils import normalize_ip
 # Aynı adresten 60 saniye içinde 5 başarısız giriş brute-force sayılır.
 THRESHOLD = 5
 TIME_WINDOW = timedelta(seconds=60)
+# 60 saniyelik eşiğin altında kalan, saatlere yayılmış denemeler ve kullanıcı adı taraması.
+# Aynı sürede başarılı giriş de yapan adres, parolasını yanlış yazan gerçek kullanıcı sayılır.
+LOGIN_HISTORY_WINDOW = timedelta(hours=24)
+SLOW_BRUTE_FORCE_THRESHOLD = 10
+ACCOUNT_ENUMERATION_THRESHOLD = 3
+# Adres başına saklanan en fazla deneme ve kullanıcı adı.
+MAX_LOGIN_HISTORY = 1000
 HTTP_AUTH_THRESHOLD = 10
 HTTP_SCAN_THRESHOLD = 20
 HTTP_SCAN_WINDOW = timedelta(minutes=5)
@@ -39,6 +46,9 @@ WEB_ATTACK_PATTERN = re.compile(
 
 # Brute-force sayımına giren başarısız girişler.
 FAILED_EVENTS = frozenset({"failed_login", "authentication_failure"})
+LOGIN_HISTORY_EVENTS = FAILED_EVENTS | {"invalid_user", "authentication_success"}
+# Doğrudan saldırgan adresi gösteren kurallar; bu bulgular ban önerisi üretir.
+BAN_EVENTS = frozenset({"BRUTE_FORCE", "slow_brute_force", "account_enumeration"})
 # Ters DNS uyuşmazlığını aktif keşif göstergesine çeviren, aynı IP'den gelen SSH olayları.
 SSH_SERVICES = frozenset({"ssh", "linux", "journal"})
 SSH_SUSPICIOUS_EVENTS = FAILED_EVENTS | {"invalid_user", "pam_authentication_failures"}
@@ -195,6 +205,11 @@ class Detector:
         self._attempts = OrderedDict()
         # IP -> ters DNS ve şüpheli SSH olaylarının zamana göre sıralı listeleri.
         self._ssh_signals = OrderedDict()
+        # Son 24 saatin giriş geçmişi. Diğer kuralların anahtarları bu uzun pencereyi
+        # bellekten atmasın diye ayrı tutulur.
+        self._login_failures = OrderedDict()
+        self._login_names = OrderedDict()
+        self._login_successes = OrderedDict()
 
     def analyze(self, log: Mapping[str, Any]) -> None:
         """Bir log kaydını sayaçlara ve tespit kurallarına aktarır."""
@@ -217,6 +232,73 @@ class Detector:
         source = log.get("ip") or log.get("remote_host")
         if event in FAILED_EVENTS and source:
             self._record_failed_login(log["service"], source, log["timestamp"], repeat)
+        self._apply_login_history_rules(log, source)
+
+    def _login_state(self, states, key, default):
+        if key not in states:
+            if len(states) >= self.state_limit:
+                states.popitem(last=False)
+            states[key] = default
+        states.move_to_end(key)
+        return states[key]
+
+    def remember_login(self, log: Mapping[str, Any]) -> None:
+        """Giriş olayını geçmişe ekler, uyarı üretmez; yeniden başlatmada geçmişi kurmak için de kullanılır."""
+        event, timestamp = log.get("event"), log.get("timestamp")
+        source = log.get("ip") or log.get("remote_host")
+        if event not in LOGIN_HISTORY_EVENTS or not source or not isinstance(timestamp, datetime):
+            return
+        timestamp = _to_naive_utc(timestamp)
+        key = (log.get("service"), source)
+        if event == "authentication_success":
+            # Başarı servisten bağımsızdır: aynı giriş auth.log ve journald'da ayrı görünebilir.
+            success = self._login_state(self._login_successes, source, [timestamp])
+            success[0] = max(success[0], timestamp)
+            return
+        if event == "invalid_user":
+            names = self._login_state(self._login_names, key, {})
+            name = str(log.get("username") or "").lower()
+            if name:
+                names[name] = max(names.get(name, timestamp), timestamp)
+                if len(names) > MAX_LOGIN_HISTORY:
+                    del names[min(names, key=names.get)]
+            return
+        failures = self._login_state(self._login_failures, key, [])
+        for _ in range(min(MAX_LOGIN_HISTORY, max(1, int(log.get("repeat") or 1)))):
+            insort(failures, timestamp)
+        del failures[:bisect_left(failures, timestamp - LOGIN_HISTORY_WINDOW)]
+        del failures[:-MAX_LOGIN_HISTORY]
+
+    def _apply_login_history_rules(self, log, source):
+        self.remember_login(log)
+        event, timestamp = log.get("event"), log.get("timestamp")
+        if (
+            not source or not isinstance(timestamp, datetime)
+            or event not in LOGIN_HISTORY_EVENTS or event == "authentication_success"
+        ):
+            return
+        timestamp = _to_naive_utc(timestamp)
+        since = timestamp - LOGIN_HISTORY_WINDOW
+        if self._login_successes.get(source, [datetime.min])[0] >= since:
+            return
+        key = (log.get("service"), source)
+        if event == "invalid_user":
+            count = sum(since <= seen <= timestamp for seen in self._login_names[key].values())
+            if count >= ACCOUNT_ENUMERATION_THRESHOLD:
+                self._emit_rule(
+                    "account_enumeration", "account_enumeration", log, key, count,
+                    f"24 saatte {count} farklı geçersiz kullanıcı adı denendi, başarılı giriş yok",
+                    "medium", 55,
+                )
+        # Hızlı brute-force zaten daha yüksek önemle bildirilir.
+        elif key not in self.brute_force_alarms:
+            count = bisect_right(self._login_failures[key], timestamp)
+            if count >= SLOW_BRUTE_FORCE_THRESHOLD:
+                self._emit_rule(
+                    "slow_brute_force", "slow_brute_force", log, key, count,
+                    f"24 saatte {count} başarısız giriş, başarılı giriş yok",
+                    "high", 70,
+                )
 
     def _correlate_reverse_dns(self, log: Mapping[str, Any]) -> None:
         """Ters DNS uyuşmazlığını, ancak aynı IP pencere içinde şüpheli SSH olayı da ürettiyse bildirir."""

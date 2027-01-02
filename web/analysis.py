@@ -67,8 +67,6 @@ def _build_anomalies(logs, predictions):
             "score": prediction["score"],
             "reason": prediction["reason"],
             "risk_level": prediction["risk_level"],
-            # Nadir ama zararsız satırlar (ör. bağlantı kapanışı) ban nedeni değildir.
-            "ban_recommended": prediction["ban_recommended"] and is_suspicious(log["event"]),
         }
         for log, prediction in zip(logs, predictions)
         if prediction["is_anomaly"]
@@ -89,39 +87,43 @@ def _add_feedback_opinions(model, items):
 
 
 def _apply_feedback_to_anomalies(anomalies):
-    """"Beklenen" denen satırlara benzeyen nadir satırlar tek başına ban nedeni olmaz."""
+    """Anomalinin nedenine, geri bildirim modelinin emin olduğu görüşü ekler."""
     for item in anomalies:
         opinion = item.get("feedback")
-        if opinion and opinion["probability"] <= 1 - FEEDBACK_CONFIDENCE:
-            item["ban_recommended"] = False
+        if _is_expected(opinion):
             item["reason"] += ", geri bildirime göre beklenen"
         elif opinion and opinion["probability"] >= FEEDBACK_CONFIDENCE:
             item["reason"] += ", geri bildirime göre beklenmeyen"
 
 
-def _build_ban_recommendations(anomalies, suspicious_addresses):
-    """ML'in ban önerileri; kesin kural bulguları canlı bulgularla birlikte ayrıca gelir."""
-    by_ip = {}
+def _is_expected(opinion):
+    return bool(opinion) and opinion["probability"] <= 1 - FEEDBACK_CONFIDENCE
 
-    def add(ip, reason, score):
-        # Alan adları banlanamaz; iç ağ adreslerini banlamak ise kendi sistemlerimizi keser.
-        if not is_public_ip(ip):
-            return
-        item = by_ip.setdefault(ip, {"ip": ip, "confirmed": False, "score": 0.0, "reasons": []})
-        item["score"] = max(item["score"], score)
-        item["reasons"].append(reason)
 
-    # 1) Adres modeli: olağandışı yoğun IP'ler
+def _build_ban_recommendations(logs, suspicious_addresses, model):
+    """Adres modelinin olağandışı bulduğu IP'ler; kural desteği yoksa panelde "incele" diye görünür.
+
+    Nadir satırlar burada bilerek kullanılmaz: nadir olmak tehlikeli olmak değildir ve
+    parolasını yanlış yazan kullanıcılar için yanlış ban önerisi üretiyordu.
+    """
+    recommendations = []
     for address, score in suspicious_addresses.items():
-        add(address, f"ML: olağandışı IP davranışı (%{score * 100:.0f})", score)
-    # 2) Satır modeli: IP başına yalnızca en yüksek skorlu satır (liste skora göre sıralıdır)
-    seen = set()
-    for item in anomalies:
-        if item["ban_recommended"] and item["ip"] not in seen:
-            seen.add(item["ip"])
-            add(item["ip"], f"ML: nadir log satırı (%{item['score'] * 100:.0f})", item["score"])
-
-    return sorted(by_ip.values(), key=lambda item: item["score"], reverse=True)
+        # Alan adları banlanamaz; iç ağ adreslerini banlamak ise kendi sistemlerimizi keser.
+        if not is_public_ip(address):
+            continue
+        evidence = [
+            {"service": log["service"], "message": log["message"]}
+            for log in logs if log["ip"] == address and is_suspicious(log["event"])
+        ]
+        _add_feedback_opinions(model, evidence)
+        # Kullanıcı bu adresin bütün şüpheli satırlarını "beklenen" saydıysa önerilmez.
+        if evidence and all(_is_expected(item.get("feedback")) for item in evidence):
+            continue
+        recommendations.append({
+            "ip": address, "confirmed": False, "score": score,
+            "reasons": [f"ML: olağandışı IP davranışı (%{score * 100:.0f})"],
+        })
+    return sorted(recommendations, key=lambda item: item["score"], reverse=True)
 
 
 class AnalysisRunner:
@@ -231,7 +233,8 @@ class AnalysisRunner:
             anomalies = _build_anomalies(logs, model.predict_batch(title, logs))
             _add_feedback_opinions(model, anomalies)
             _apply_feedback_to_anomalies(anomalies)
-            recommendations = _build_ban_recommendations(anomalies, model.predict_addresses(title, logs))
+            recommendations = _build_ban_recommendations(
+                logs, model.predict_addresses(title, logs), model)
         return {
             "title": title,
             "training": training,

@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 import config
 import web.app as web_app
-from tests.live_data import apache_lines, build_database, ssh_lines
+from tests.live_data import apache_lines, build_database, busy_address_lines, ssh_lines
 from web.analysis import AnalysisRunner
 from web.auth import AuthStore
 from web.bans import BanStore
@@ -270,11 +270,12 @@ class AnalysisTests(TemporaryDirectoryTest):
         self.assertEqual(events[-1][0], "analysis_complete")
         web = status["sources"]["Web"]
         self.assertTrue(web["training"]["ready"])
-        # Tekil 403 nadirdir ama şüpheli olay sayılmaz; tek başına ban nedeni olmaz.
+        # Nadir satır anomali olarak gösterilir ama tek başına ban nedeni olmaz.
         self.assertEqual(web["ml_anomalies"][0]["ip"], "222.166.160.184")
         self.assertEqual(web["ban_recommendations"], [])
-        self.assertEqual(
-            [item["ip"] for item in status["sources"]["SSH"]["ban_recommendations"]], ["8.8.8.8"])
+        ssh = status["sources"]["SSH"]
+        self.assertIn("8.8.8.8", [item["ip"] for item in ssh["ml_anomalies"]])
+        self.assertEqual(ssh["ban_recommendations"], [])
         for title, rows in (("Yeni", 51), ("Sessiz", 0)):
             result = status["sources"][title]
             self.assertEqual((result["training"]["ready"], result["training"]["rows"]), (False, rows))
@@ -325,21 +326,20 @@ class AnalysisTests(TemporaryDirectoryTest):
         self.assertEqual(retrained_results, results)
 
     def test_feedback_changes_ml_recommendations_and_comments_on_findings(self):
-        findings = build_database(self.database, {"SSH": ("ssh", ssh_lines())})
+        findings = build_database(self.database, {"SSH": ("ssh", busy_address_lines())})
         before, _ = self.run_with(AnalysisRunner)
-        self.assertEqual(
-            [item["ip"] for item in before["sources"]["SSH"]["ban_recommendations"]], ["8.8.8.8"])
+        recommendation, = before["sources"]["SSH"]["ban_recommendations"]
+        self.assertEqual((recommendation["ip"], recommendation["confirmed"]), ("8.8.8.8", False))
 
         feedback = [
-            {"label": "expected", "log_type": "ssh", "message": "Invalid user oracle from 8.8.8.8"},
-            {"label": "unexpected", "log_type": "ssh", "message": "Failed password for root from 1.2.3.4 port 22 ssh2"},
+            {"label": "expected", "log_type": "ssh", "message": "Failed password for user1 from 8.8.8.8 port 22 ssh2"},
+            {"label": "unexpected", "log_type": "ssh", "message": "Invalid user oracle from 1.2.3.4"},
         ]
         after, _ = self.run_with(
             WorkerAnalysisRunner, feedback=lambda: feedback, findings=lambda: findings)
         self.assertEqual(after["sources"]["SSH"]["ban_recommendations"], [])
-        opinion, = after["finding_opinions"]
-        self.assertEqual(opinion["message"], "Invalid user oracle from 8.8.8.8")
-        self.assertFalse(opinion["feedback"]["is_unexpected"])
+        self.assertTrue(after["finding_opinions"])
+        self.assertFalse(any(item["feedback"]["is_unexpected"] for item in after["finding_opinions"]))
 
     def test_worker_reports_fatal_error_and_can_run_again(self):
         self.database.write_bytes(b"bozuk veritabani" * 100)

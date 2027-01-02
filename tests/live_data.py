@@ -24,6 +24,7 @@ def apache_lines(count=600):
 
 
 def ssh_lines(count=600):
+    """Olağan girişler ve sonda, genel IP'den gelen tek bir nadir ve şüpheli satır."""
     lines = [
         f"{START + timedelta(seconds=10 * index):%b %d %H:%M:%S} h sshd[1]: "
         "Accepted publickey for bob from 10.0.0.5 port 22 ssh2"
@@ -31,6 +32,16 @@ def ssh_lines(count=600):
     ]
     rare = START + timedelta(seconds=10 * count)
     lines.append(f"{rare:%b %d %H:%M:%S} h sshd[1]: Invalid user oracle from 8.8.8.8")
+    return lines
+
+
+def busy_address_lines():
+    """20 sakin adres, olağan girişler ve bir dakikada 40 kez deneyen 8.8.8.8."""
+    lines = ssh_lines()[:-1]
+    lines += [f"Dec 30 10:{i:02}:00 h sshd[1]: Failed password for root from 1.1.1.{i} port 22 ssh2"
+              for i in range(1, 21)]
+    lines += [f"Dec 30 11:00:{i:02} h sshd[1]: Failed password for user{i} from 8.8.8.8 port 22 ssh2"
+              for i in range(40)]
     return lines
 
 

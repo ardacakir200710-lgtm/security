@@ -50,6 +50,49 @@ class BruteForceTests(unittest.TestCase):
         self.assertIn(("ssh", "evil.example"), self.analyze(*logs))
 
 
+class LoginHistoryTests(unittest.TestCase):
+    def alerts(self, *logs, detector=None):
+        detector = detector or Detector()
+        for log in logs:
+            detector.analyze(log)
+        return [(alert["type"], alert["count"]) for alert in detector.rule_alerts]
+
+    @staticmethod
+    def slow(count, gap=1800):
+        return [failed_login(index * gap) for index in range(count)]
+
+    @staticmethod
+    def invalid(*names, gap=600):
+        return [failed_login(index * gap, event="invalid_user", username=name) for index, name in enumerate(names)]
+
+    def test_slow_brute_force_needs_ten_failures_in_a_day(self):
+        self.assertEqual(self.alerts(*self.slow(9)), [])
+        self.assertEqual(self.alerts(*self.slow(12)), [("slow_brute_force", 12)])
+        self.assertEqual(self.alerts(*self.slow(20, gap=3 * 3600)), [])
+
+    def test_successful_login_means_real_user(self):
+        success = failed_login(60, event="authentication_success")
+        self.assertEqual(self.alerts(success, *self.slow(12)), [])
+        self.assertEqual(self.alerts(success, *self.invalid("a", "b", "c")), [])
+        # Başka adresin veya bir günden eski girişin etkisi yoktur.
+        for other in ({**success, "ip": "5.6.7.8"}, failed_login(-90000, event="authentication_success")):
+            self.assertEqual(self.alerts(other, *self.slow(10)), [("slow_brute_force", 10)])
+
+    def test_fast_brute_force_is_not_reported_twice(self):
+        self.assertEqual(self.alerts(*(failed_login(index) for index in range(20))), [])
+
+    def test_enumeration_counts_distinct_names(self):
+        self.assertEqual(self.alerts(*self.invalid("admin", "Admin", "admin", "test")), [])
+        self.assertEqual(self.alerts(*self.invalid("admin", "test", "git")), [("account_enumeration", 3)])
+
+    def test_remembered_logins_count_without_alerting(self):
+        detector = Detector()
+        for log in self.slow(9):
+            detector.remember_login(log)
+        self.assertEqual(detector.rule_alerts, [])
+        self.assertEqual(self.alerts(failed_login(9 * 1800), detector=detector), [("slow_brute_force", 10)])
+
+
 class ReverseDnsCorrelationTests(unittest.TestCase):
     IP = "187.141.143.180"
     DNS = (

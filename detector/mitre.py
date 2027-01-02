@@ -2,6 +2,8 @@
 
 MITRE_BY_EVENT = {
     "BRUTE_FORCE": [("T1110", "Brute Force", "Credential Access")],
+    "slow_brute_force": [("T1110", "Brute Force", "Credential Access")],
+    "account_enumeration": [("T1087", "Account Discovery", "Discovery")],
     "failed_login": [("T1110", "Brute Force", "Credential Access")],
     "authentication_failure": [("T1110", "Brute Force", "Credential Access")],
     "invalid_user": [("T1087", "Account Discovery", "Discovery")],

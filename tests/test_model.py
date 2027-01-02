@@ -12,7 +12,7 @@ from sklearn.ensemble import IsolationForest
 from ml import LogAnomalyModel, ModelLoadError, training_progress
 from ml.model import _Forest
 from parser import parse_line
-from tests.live_data import START, apache_lines, parsed, ssh_lines
+from tests.live_data import START, apache_lines, busy_address_lines, parsed, ssh_lines
 
 
 class ModelTests(unittest.TestCase):
@@ -36,19 +36,9 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(common["is_anomaly"])
         self.assertTrue(rare["is_anomaly"])
         self.assertGreater(rare["score"], common["score"])
-        self.assertTrue(rare["ban_recommended"])
-
-    def test_private_ip_is_not_recommended(self):
-        prediction, = self.predict(
-            "[Wed Dec 30 09:40:00 2026] [error] [client 10.0.0.5] Directory index forbidden by rule: /var/www/html/")
-        self.assertTrue(prediction["is_anomaly"])
-        self.assertFalse(prediction["ban_recommended"])
 
     def test_busy_address_is_flagged_and_quiet_ones_are_not(self):
-        # 20 sakin adres, olağan girişler ve bir dakikada 40 kez deneyen bir saldırgan.
-        lines = [f"Dec 30 10:{i:02}:00 h sshd[1]: Failed password for root from 1.1.1.{i} port 22 ssh2" for i in range(1, 21)]
-        lines += [f"Dec 30 11:00:{i:02} h sshd[1]: Failed password for user{i} from 8.8.8.8 port 22 ssh2" for i in range(40)]
-        logs = parsed("ssh", lines + ssh_lines()[:-1])
+        logs = parsed("ssh", busy_address_lines())
         model = LogAnomalyModel().train({"SSH": logs})
         self.assertEqual(list(model.predict_addresses("SSH", logs)), ["8.8.8.8"])
 

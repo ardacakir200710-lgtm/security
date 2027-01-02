@@ -72,8 +72,8 @@ pickle/joblib güvenlik nedeniyle kullanılmaz.
   scikit-learn/scipy sunucuya yüklenmez, iş bitince belleğin tamamı geri verilir.
 - **Geri bildirim:** Bulgu detayındaki "Beklenen" / "Beklenmeyen" düğmeleri veya
   `POST /api/feedback`. Bir serviste iki etiketten de örnek varsa sonraki ML analizi bu
-  kayıtlarla model eğitir ve benzer bulguların yanında görüşünü gösterir. "Beklenen"
-  satırlara benzeyen nadir satırlar tek başına ban önerisi üretmez. Kural bulguları
+  kayıtlarla model eğitir ve benzer bulguların yanında görüşünü gösterir. Bütün
+  şüpheli satırları "Beklenen" olan adres için ML önerisi üretilmez. Kural bulguları
   gizlenmez, puanları değişmez.
 - **Geri bildirim modelinin ölçümü:** `POST /api/model/feedback-retrain`. Her mesaj, onu
   görmemiş bir modelle tahmin edilir (çapraz doğrulama). Her sınıfta en az 2 farklı mesaj
@@ -103,13 +103,30 @@ pickle/joblib güvenlik nedeniyle kullanılmaz.
 
 ## Ban önerileri nasıl oluşur?
 
-1. **Kural:** 60 saniyede 5 veya daha fazla başarısız giriş (brute-force).
-2. **ML, IP davranışı:** Diğer adreslere göre olağandışı yoğun olan IP.
-3. **ML, nadir satır:** Logda çok seyrek görülen, aynı zamanda şüpheli bir olay üreten IP.
+Kurallar canlı loglarda anında çalışır ve ban önerir:
 
-Öneriler panelde **IP Ban Yönetimi** sayfasında nedenleriyle listelenir.
-Kural önerileri canlı bulgularla anında, ML önerileri ML analizi çalışınca oluşur.
-Kural bulguları listede önce gelir. İç ağ adresleri ve alan adları önerilmez.
+1. **Brute-force:** 60 saniyede 5 veya daha fazla başarısız giriş.
+2. **Yavaş brute-force:** 24 saatte en az 10 başarısız giriş ve hiç başarılı giriş yok.
+3. **Kullanıcı adı taraması:** 24 saatte en az 3 farklı geçersiz kullanıcı adı ve hiç
+   başarılı giriş yok.
+
+ML analizi, diğer adreslere göre olağandışı yoğun IP'leri ekler. Öneriler panelde
+**IP Ban Yönetimi** sayfasında güven düzeyiyle listelenir:
+
+| Düzey | Anlamı |
+|---|---|
+| Kural + ML · Yüksek güven | İkisi de aynı adresi işaretledi |
+| Kural · Kesin eşik | Kural eşiği aşıldı |
+| Yalnızca ML · İncele | Kural kanıtı yok; banlamadan önce inceleyin |
+
+Nadir log satırları yalnızca anomali olarak gösterilir, ban önerisi üretmez: nadir
+olmak tehlikeli olmak değildir. İç ağ adresleri ve alan adları önerilmez. Bir adresin
+bütün şüpheli satırları geri bildirimde "Beklenen" sayıldıysa ML o adresi önermez.
+
+**Doğruluk ölçümü:** `python -m tests.detection_benchmark`, saldırganları önceden bilinen
+sentetik SSH senaryolarında doğru, yanlış ve kaçan önerileri tablo olarak yazar.
+`tests/test_detection_quality.py` aynı ölçümü test takımında çalıştırır ve doğruluk
+eşiğin altına düşerse başarısız olur. Sonuç gerçek trafikteki başarının garantisi değildir.
 
 ## Ek saldırı kuralları ve telemetri
 

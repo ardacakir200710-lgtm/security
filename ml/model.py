@@ -24,7 +24,6 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from detector import TIME_WINDOW, is_suspicious
-from ip_utils import is_public_ip
 
 # Rakam içeren kelimeler (PID, port, IP, blok numarası) modele tek bir işaret olarak
 # verilir; yoksa sözlük, satırın türünü anlatmayan rastgele sayılarla dolar.
@@ -35,7 +34,7 @@ NUMBER_TOKEN_PATTERN = re.compile(r"\S*\d\S*")
 OUTLIER_IQR_FACTOR = 1.5
 MIN_SPREAD = 1e-6
 
-# Skor eşikleri: 0,50 ve üstü anomali, 0,60 ve üstü orta risk (ban önerilebilir),
+# Skor eşikleri: 0,50 ve üstü anomali, 0,60 ve üstü orta risk,
 # 0,75 ve üstü yüksek risk.
 HIGH_RISK_SCORE = 0.75
 MEDIUM_RISK_SCORE = 0.60
@@ -631,6 +630,4 @@ class LogAnomalyModel:
                 "medium" if score >= MEDIUM_RISK_SCORE else
                 "low"
             ),
-            # İç ağ adresleri (ör. HDFS düğümleri) için ban önerilmez.
-            "ban_recommended": score >= MEDIUM_RISK_SCORE and is_public_ip(log.get("ip")),
         }
