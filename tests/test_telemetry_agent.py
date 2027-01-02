@@ -15,6 +15,7 @@ from agent.telemetry_agent import (
     LogTailer,
     MAX_REQUEST_BODY_BYTES,
     MAX_REQUEST_RECORDS,
+    ManagedSources,
     collect_network_events,
     make_argument_parser,
     parse_log_file_spec,
@@ -314,6 +315,42 @@ class LogTailerTests(unittest.TestCase):
         self.assertEqual(events[0]["pid"], 202)
         self.assertEqual(repeated_events, [])
         self.assertEqual(output.getvalue().count("Ağ görünürlüğü sınırlı"), 1)
+
+
+class ManagedSourcesTests(unittest.TestCase):
+    def test_sources_are_followed_and_dropped_without_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log, listing = Path(directory) / "app.log", Path(directory) / "sources.json"
+            log.write_text("eski\n", encoding="utf-8")
+            managed = ManagedSources(listing)
+            self.addCleanup(managed.close)
+            managed.refresh()
+            self.assertEqual(managed.tailers, {})
+
+            listing.write_text(json.dumps([
+                {"id": "a", "title": "Uygulama", "log_type": "ssh", "path": str(log)},
+            ]), encoding="utf-8")
+            managed.refresh()
+            tailer = managed.tailers["a"]
+            self.assertEqual(tailer.poll(), [])
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write("yeni\n")
+            item, = tailer.poll()
+            self.assertEqual((item["line"], item["source"]), ("yeni", "Uygulama"))
+
+            with redirect_stderr(io.StringIO()):
+                listing.write_text("{bozuk", encoding="utf-8")
+                managed.refresh()
+            self.assertIs(managed.tailers["a"], tailer)
+
+            listing.write_text("[]", encoding="utf-8")
+            managed.refresh()
+            self.assertEqual(managed.tailers, {})
+            self.assertIsNone(tailer.handle)
+
+    def test_log_source_argument_keeps_title(self):
+        args = make_argument_parser().parse_args(["--log-source", "Apache access=apache=/a=b.log"])
+        self.assertEqual(args.log_source, [("Apache access", "apache", Path("/a=b.log"))])
 
 
 if __name__ == "__main__":

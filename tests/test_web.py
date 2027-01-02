@@ -6,18 +6,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
 from fastapi.testclient import TestClient
 
 import config
-from detector import Detector
 import web.app as web_app
-from config import LOG_FILES
-from parser import parse_line
-from web.analysis import AnalysisRunner, build_security_report
+from tests.live_data import apache_lines, build_database, ssh_lines
+from web.analysis import AnalysisRunner
 from web.auth import AuthStore
 from web.bans import BanStore
 from web.events import EventBroker
@@ -169,164 +166,72 @@ class RecordingBroker:
 
 
 class AnalysisTests(TemporaryDirectoryTest):
-    def run_analysis(self, log_files):
+    def setUp(self):
+        super().setUp()
+        self.database = self.directory / "telemetry.sqlite3"
+
+    def run_with(self, runner_class, database=None, model_path=None, **options):
         broker = RecordingBroker()
-        runner = AnalysisRunner(log_files, broker, self.directory / "model.npz")
+        runner = runner_class(database or self.database, broker, model_path, **options)
         self.assertTrue(runner.try_start())
         runner.run()
         self.assertFalse(runner.status()["running"])
-        return runner.status(), [event_type for event_type, _ in broker.events]
-
-    def test_invalid_date_does_not_stop_analysis(self):
-        path = self.directory / "ssh.log"
-        good = "".join(f"Dec 10 10:00:0{i} h sshd[1]: Failed password for root from 1.2.3.4 port 22 ssh2\n" for i in range(6))
-        path.write_text(good + "Feb 31 10:00:00 h sshd[1]: x\n", encoding="utf-8")
-        status, events = self.run_analysis({"SSH": ("ssh", path)})
-        result = status["sources"]["SSH"]
-        self.assertEqual((result["parsed"], result["unmatched"]), (6, 1))
-        self.assertEqual(result["security_report"][0]["type"], "BRUTE_FORCE")
-        self.assertEqual(events[-1], "analysis_complete")
-
-    def test_security_report_shows_top_five_minute_brute_force_intervals(self):
-        logs = [
-            {
-                "event": event,
-                "service": "ssh",
-                "ip": "1.2.3.4",
-                "remote_host": None,
-                "timestamp": timestamp,
-                "repeat": repeat,
-                "username": f"user-{timestamp.minute}",
-                "level": "WARNING",
-                "message": "Failed password",
-            }
-            for timestamp, repeat, event in (
-                (datetime(2026, 1, 1, 10, 2), 5, "authentication_failure"),
-                (datetime(2026, 1, 1, 10, 7), 10, "failed_login"),
-                (datetime(2026, 1, 1, 10, 12), 15, "failed_login"),
-                (datetime(2026, 1, 1, 10, 17), 20, "failed_login"),
-                (datetime(2026, 1, 1, 10, 22), 25, "failed_login"),
-                (datetime(2026, 1, 1, 10, 27), 7, "failed_login"),
-                (datetime(2026, 1, 1, 10, 57), 200, "failed_login"),
-            )
-        ]
-        detector = Detector()
-        for log in logs:
-            detector.analyze(log)
-        report, = build_security_report("SSH", logs, detector)
-
-        self.assertEqual(report["count"], 282)
-        self.assertEqual(report["severity"], "critical")
-        self.assertEqual(len(report["activities"]), 7)
-        self.assertEqual(report["activities"][0], {
-            "timestamp": "2026-01-01 10:02:00",
-            "username": "user-2",
-            "attempts": 5,
-            "message": "Failed password",
-        })
-        self.assertEqual(report["attempts_by_interval"], [
-            {"interval": "2026-01-01 10:55 - 10:59", "count": 200},
-            {"interval": "2026-01-01 10:20 - 10:24", "count": 25},
-            {"interval": "2026-01-01 10:15 - 10:19", "count": 20},
-            {"interval": "2026-01-01 10:10 - 10:14", "count": 15},
-            {"interval": "2026-01-01 10:05 - 10:09", "count": 10},
-        ])
-
-    def test_risk_score_controls_severity_instead_of_warning_level(self):
-        log = {
-            "event": "http_exploit_attempt",
-            "service": "apache",
-            "ip": "198.51.100.10",
-            "remote_host": None,
-            "timestamp": datetime(2026, 1, 1, 10, 0),
-            "repeat": 30,
-            "username": None,
-            "level": "WARNING",
-            "message": "HTTP unauthorized",
-        }
-        detector = Detector()
-        detector.analyze(log)
-        report = build_security_report("Apache", [log], detector)
-        report = next(item for item in report if item["type"] == "http_exploit_attempt")
-
-        self.assertEqual(report["risk_score"], 67)
-        self.assertEqual(report["severity"], "high")
-
-    def test_additional_rule_alerts_are_in_security_report(self):
-        logs = [
-            {
-                "event": "http_unauthorized",
-                "service": "apache",
-                "ip": "198.51.100.10",
-                "remote_host": None,
-                "timestamp": datetime(2026, 1, 1, 10, 0, second),
-                "repeat": 1,
-                "level": "WARNING",
-                "message": "GET /private 401",
-            }
-            for second in range(10)
-        ]
-        detector = Detector()
-        for log in logs:
-            detector.analyze(log)
-
-        report = build_security_report("Apache", logs, detector)
-        self.assertIn("credential_attack", {item["type"] for item in report})
-
-    def _ssh_report(self, *messages):
-        detector = Detector()
-        logs = [parse_line("ssh", f"Dec 10 10:00:{second:02} h sshd[1]: {message}")
-                for second, message in enumerate(messages)]
-        for log in logs:
-            detector.analyze(log)
-        return build_security_report("OpenSSH", logs, detector)
-
-    def test_mistyped_password_is_not_reported_and_pam_line_is_not_duplicated(self):
-        failed = "Failed password for bob from 1.2.3.4 port 22 ssh2"
-        pam = "pam_unix(sshd:auth): authentication failure; logname= rhost=1.2.3.4  user=bob"
-        self.assertEqual(self._ssh_report(pam, failed), [])
-        self.assertEqual([item["type"] for item in self._ssh_report(*[pam, failed] * 3)], ["failed_login"])
-        self.assertEqual([item["type"] for item in self._ssh_report(*[pam, failed] * 5)], ["BRUTE_FORCE"])
-        self.assertEqual([item["type"] for item in self._ssh_report(*[pam] * 3)], ["pam_authentication_failures"])
-
-    def test_every_public_brute_force_ip_is_recommended(self):
-        status, _ = self.run_analysis({title: LOG_FILES[title] for title in ("OpenSSH", "Linux")})
-        for result in status["sources"].values():
-            attackers = {item["ip"] for item in result["security_report"] if item["type"] == "BRUTE_FORCE" and item["ip"]}
-            confirmed = {item["ip"] for item in result["ban_recommendations"] if item["confirmed"]}
-            self.assertTrue(attackers)
-            self.assertEqual(attackers, confirmed)
-
-    def test_missing_source_does_not_stop_others(self):
-        status, events = self.run_analysis({"Yok": ("ssh", self.directory / "yok.log"), "Apache": LOG_FILES["Apache"]})
-        self.assertEqual((list(status["errors"]), list(status["sources"])), (["Yok"], ["Apache"]))
-        self.assertEqual(events[-1], "analysis_complete")
-
-    def test_fatal_error_is_published(self):
-        status, events = self.run_analysis({"Yok": ("ssh", self.directory / "yok.log")})
-        self.assertTrue(status["analysis_error"])
-        self.assertEqual(events[-1], "analysis_error")
-
-
-class WorkerTests(TemporaryDirectoryTest):
-    def run_with(self, runner_class, log_files):
-        broker = RecordingBroker()
-        runner = runner_class(log_files, broker)
-        self.assertTrue(runner.try_start())
-        runner.run()
         return runner.status(), broker.events
 
+    def test_ml_suggests_only_for_sources_with_enough_live_data(self):
+        build_database(self.database, {
+            "Web": ("apache", apache_lines()),
+            "SSH": ("ssh", ssh_lines()),
+            "Yeni": ("ssh", ssh_lines(50)),
+        })
+        status, events = self.run_with(
+            AnalysisRunner, model_path=self.directory / "model.npz", titles=lambda: ["Web", "SSH", "Yeni", "Sessiz"])
+        self.assertIsNone(status["analysis_error"])
+        self.assertEqual(events[0], ("analysis_start", {"total": 4}))
+        self.assertEqual(events[-1][0], "analysis_complete")
+        web = status["sources"]["Web"]
+        self.assertTrue(web["training"]["ready"])
+        # Tekil 403 nadirdir ama şüpheli olay sayılmaz; tek başına ban nedeni olmaz.
+        self.assertEqual(web["ml_anomalies"][0]["ip"], "222.166.160.184")
+        self.assertEqual(web["ban_recommendations"], [])
+        self.assertEqual(
+            [item["ip"] for item in status["sources"]["SSH"]["ban_recommendations"]], ["8.8.8.8"])
+        for title, rows in (("Yeni", 51), ("Sessiz", 0)):
+            result = status["sources"][title]
+            self.assertEqual((result["training"]["ready"], result["training"]["rows"]), (False, rows))
+            self.assertEqual((result["ml_anomalies"], result["ban_recommendations"]), ([], []))
+
+    def test_no_live_data_is_not_an_error(self):
+        status, events = self.run_with(AnalysisRunner)
+        self.assertEqual((status["sources"], status["analysis_error"]), ({}, None))
+        self.assertEqual(events[-1][0], "analysis_complete")
+
+    def test_failing_source_does_not_stop_others(self):
+        build_database(self.database, {"Web": ("apache", apache_lines()), "SSH": ("ssh", ssh_lines())})
+        original = AnalysisRunner._analyze_source
+
+        def analyze(title, logs, model):
+            if title == "Web":
+                raise RuntimeError("bozuk")
+            return original(title, logs, model)
+
+        with mock.patch.object(AnalysisRunner, "_analyze_source", staticmethod(analyze)):
+            status, events = self.run_with(AnalysisRunner)
+        self.assertEqual((status["errors"], list(status["sources"])), ({"Web": "bozuk"}, ["SSH"]))
+        self.assertEqual(events[-1][0], "analysis_complete")
+
     def test_worker_gives_same_results_and_events_as_in_process_analysis(self):
-        log_files = {"Apache": LOG_FILES["Apache"], "Yok": ("ssh", self.directory / "yok.log")}
-        expected_status, expected_events = self.run_with(AnalysisRunner, log_files)
-        status, events = self.run_with(WorkerAnalysisRunner, log_files)
+        findings = build_database(self.database, {"Web": ("apache", apache_lines())})
+        options = {"titles": lambda: ["Web"], "findings": lambda: findings}
+        expected = self.run_with(AnalysisRunner, **options)
+        actual = self.run_with(WorkerAnalysisRunner, **options)
         # JSON'a çevirip karşılaştırmak demet/liste farkını yok sayar.
-        self.assertEqual(status, json.loads(json.dumps(expected_status)))
-        self.assertEqual(json.loads(json.dumps(events)), json.loads(json.dumps(expected_events)))
+        self.assertEqual(json.loads(json.dumps(actual)), json.loads(json.dumps(expected)))
 
     def test_worker_reuses_saved_model_until_retrain(self):
+        build_database(self.database, {"Web": ("apache", apache_lines())})
         path = self.directory / "model.npz"
-        runner = WorkerAnalysisRunner({"Apache": LOG_FILES["Apache"]}, RecordingBroker(), path)
+        runner = WorkerAnalysisRunner(self.database, RecordingBroker(), path)
 
         def analyze(**options):
             self.assertTrue(runner.try_start())
@@ -340,37 +245,26 @@ class WorkerTests(TemporaryDirectoryTest):
         self.assertGreater(retrained, first)
         self.assertEqual(retrained_results, results)
 
-    def test_feedback_changes_ban_recommendations_but_not_rule_findings(self):
-        # Olağan girişlerin arasında, genel IP'den gelen tek bir şüpheli satır.
-        path = self.directory / "ssh.log"
-        lines = [f"Dec 10 10:{i // 60:02}:{i % 60:02} h sshd[1]: Accepted publickey for bob from 10.0.0.5 port 22 ssh2"
-                 for i in range(300)]
-        lines.append("Dec 10 10:06:00 h sshd[1]: Invalid user oracle from 8.8.8.8")
-        path.write_text("\n".join(lines), encoding="utf-8")
-        log_files = {"SSH": ("ssh", path)}
-        plain = AnalysisRunner(log_files, RecordingBroker())
-        plain.try_start()
-        plain.run()
-        before = plain.status()["sources"]["SSH"]
-        self.assertEqual([item["ip"] for item in before["ban_recommendations"]], ["8.8.8.8"])
+    def test_feedback_changes_ml_recommendations_and_comments_on_findings(self):
+        findings = build_database(self.database, {"SSH": ("ssh", ssh_lines())})
+        before, _ = self.run_with(AnalysisRunner)
+        self.assertEqual(
+            [item["ip"] for item in before["sources"]["SSH"]["ban_recommendations"]], ["8.8.8.8"])
 
         feedback = [
             {"label": "expected", "log_type": "ssh", "message": "Invalid user oracle from 8.8.8.8"},
             {"label": "unexpected", "log_type": "ssh", "message": "Failed password for root from 1.2.3.4 port 22 ssh2"},
         ]
-        runner = WorkerAnalysisRunner(log_files, RecordingBroker(), feedback=lambda: feedback)
-        runner.try_start()
-        runner.run()
-        after = runner.status()["sources"]["SSH"]
-        self.assertEqual(after["ban_recommendations"], [])
-        self.assertTrue(any("feedback" in item for item in after["security_report"]))
-        without_opinion = [
-            {key: value for key, value in item.items() if key != "feedback"} for item in after["security_report"]
-        ]
-        self.assertEqual(without_opinion, before["security_report"])
+        after, _ = self.run_with(
+            WorkerAnalysisRunner, feedback=lambda: feedback, findings=lambda: findings)
+        self.assertEqual(after["sources"]["SSH"]["ban_recommendations"], [])
+        opinion, = after["finding_opinions"]
+        self.assertEqual(opinion["message"], "Invalid user oracle from 8.8.8.8")
+        self.assertFalse(opinion["feedback"]["is_unexpected"])
 
     def test_worker_reports_fatal_error_and_can_run_again(self):
-        runner = WorkerAnalysisRunner({"Yok": ("ssh", self.directory / "yok.log")}, RecordingBroker())
+        self.database.write_bytes(b"bozuk veritabani" * 100)
+        runner = WorkerAnalysisRunner(self.database, RecordingBroker())
         for _ in range(2):
             self.assertTrue(runner.try_start())
             runner.run()
@@ -379,12 +273,15 @@ class WorkerTests(TemporaryDirectoryTest):
 
     def test_crashed_worker_is_reported(self):
         with mock.patch("web.worker.sys.executable", "/usr/bin/false"):
-            status, events = self.run_with(WorkerAnalysisRunner, {})
+            status, events = self.run_with(WorkerAnalysisRunner)
         self.assertTrue(status["analysis_error"])
         self.assertEqual(events[-1][0], "analysis_error")
 
     def test_quality_and_feedback_jobs(self):
-        self.assertGreater(data_quality({"Apache": LOG_FILES["Apache"]})["quality"]["total"], 0)
+        build_database(self.database, {"Web": ("apache", apache_lines(200))})
+        result = data_quality(self.database, ["Web"])
+        self.assertEqual(result["quality"]["total"], 201)
+        self.assertNotEqual(result["drift"]["status"], "insufficient_data")
         items = [
             {"label": label, "log_type": "ssh", "message": message}
             for label, message in (("expected", "session opened"), ("unexpected", "failed password"))

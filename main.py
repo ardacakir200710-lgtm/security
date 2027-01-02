@@ -8,7 +8,7 @@ import uvicorn
 from agent.log_simulator import LiveLogSimulator
 from config import (
     BASE_DIR, HOST, JOURNALCTL_ENABLED, LIVE_LOG_DIR, LIVE_LOG_FILES, LOG_MODE,
-    PORT, TELEMETRY_API_KEY,
+    LOG_SOURCES_FILE, PORT, TELEMETRY_API_KEY,
 )
 from web.app import app, broker
 
@@ -47,11 +47,13 @@ def start_telemetry_agent():
         "--api-url",
         f"http://{agent_host}:{PORT}",
         "--network",
+        "--sources-file",
+        str(LOG_SOURCES_FILE),
     ]
     if LIVE_LOG_FILES:
         command.append("--log-tail")
-        for log_type, path in LIVE_LOG_FILES.values():
-            command.extend(["--log-file", f"{log_type}={path}"])
+        for title, (log_type, path) in LIVE_LOG_FILES.items():
+            command.extend(["--log-source", f"{title}={log_type}={path}"])
     if JOURNALCTL_ENABLED:
         command.append("--journalctl")
 
@@ -137,7 +139,7 @@ if __name__ == "__main__":
     simulator_process = start_log_simulator()
     if LOG_MODE == "system" and not LIVE_LOG_FILES and not JOURNALCTL_ENABLED:
         print(
-            "Gerçek sistem logu bulunamadı; ajan yalnızca endpoint ağ metadatasını izleyecek.",
+            "Gerçek sistem logu bulunamadı; ajan ağ metadatasını ve panelden eklenen kaynakları izleyecek.",
             file=sys.stderr,
         )
     agent_process = start_telemetry_agent()

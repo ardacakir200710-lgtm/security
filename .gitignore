@@ -9,3 +9,4 @@ data/bans.json.*
 /data/telemetry.sqlite3*
 /data/auth.sqlite3*
 /data/.auth_session_secret
+/data/log_sources.json*

@@ -17,13 +17,44 @@
     return body;
   }
 
-  // Statik rapordaki "YYYY-AA-GG SS:DD:ss" biçimine çevirir; tablo bu metne göre sıralanır.
+  // Yerel saatte "YYYY-AA-GG SS:DD:ss" biçimine çevirir; tablo bu metne göre sıralanır.
   function formatLocalTimestamp(value) {
     const date = new Date(value);
     const pad = number => String(number).padStart(2, "0");
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
       + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
   }
+
+  // Sunucu zamanları UTC gönderir; brute-force grafiği ve aktivite tablosu yerel saati gösterir.
+  function localizeFinding(item) {
+    return {
+      ...item,
+      timestamp: formatLocalTimestamp(item.timestamp),
+      attempts_by_interval: item.attempts_by_interval?.map(({ start, minutes, count }) => {
+        const end = new Date(new Date(start).getTime() + (minutes - 1) * 60000);
+        return {
+          interval: `${formatLocalTimestamp(start).slice(0, 16)} - ${formatLocalTimestamp(end).slice(11, 16)}`,
+          count,
+        };
+      }),
+      activities: item.activities?.map(activity => ({
+        ...activity,
+        timestamp: formatLocalTimestamp(activity.timestamp),
+      })),
+    };
+  }
+
+  const LOG_TYPES = [
+    ["ssh", "OpenSSH"],
+    ["apache", "Apache / Nginx"],
+    ["auth", "Linux auth.log / secure"],
+    ["linux", "Linux syslog"],
+    ["journal", "journald (short-iso)"],
+    ["windows", "Windows (CBS)"],
+    ["hdfs", "HDFS"],
+    ["android", "Android logcat"],
+    ["bgl", "BlueGene/L"],
+  ];
 
   const SEVERITY_RANK = { low: 0, medium: 1, high: 2, critical: 3 };
 
@@ -46,10 +77,10 @@
     }
   }
 
-  // Tüm kaynakların önerilerini IP başına birleştirir; zaten banlı IP'ler çıkarılır.
-  function mergeBanRecommendations(sources, bannedAddresses) {
+  // Kural ve ML önerilerini IP başına birleştirir; zaten banlı IP'ler çıkarılır.
+  function mergeBanRecommendations(recommendations, bannedAddresses) {
     const byIp = new Map();
-    Object.values(sources).flatMap(result => result.ban_recommendations || []).forEach(item => {
+    recommendations.forEach(item => {
       if (bannedAddresses.has(item.ip)) return;
       const current = byIp.get(item.ip) || { ip: item.ip, confirmed: false, score: 0, reasons: [] };
       byIp.set(item.ip, {
@@ -285,7 +316,7 @@
       { key: `${item.agent_id}-${item.timestamp}-${index}` },
       h("td", null, formatTime(item.timestamp)),
       h("td", null, `${item.hostname} / ${item.agent_id}`),
-      h("td", null, item.log_type),
+      h("td", null, item.source || item.log_type),
       h("td", null, item.event_name || item.process_name || item.log_type),
       h("td", null, h(
         "span",
@@ -342,7 +373,7 @@
         h("div", null,
           h("p", { className: "breadcrumb" }, "Sentinel SOC / Canlı Telemetri"),
           h("h1", null, "Canlı Telemetri"),
-          h("p", { className: "page-description" }, "Endpoint agent akışı · statik log analizinden ayrı")),
+          h("p", { className: "page-description" }, "Endpoint ajanlarından gelen log ve ağ akışı")),
         refreshControl),
       error && h("div", { className: "telemetry-error", role: "alert" }, error),
       h("section", { className: "metrics telemetry-metrics" },
@@ -359,7 +390,7 @@
       ),
       Panel(
         "Endpoint Ağ Telemetrisi",
-        "Yalnızca canlı endpoint olayları · mevcut statik analiz sayaçlarından ayrı",
+        "Endpoint'lerin canlı ağ bağlantıları",
         h("div", null, filters, networkTable),
         h("span", { className: "badge" }, `${networkEvents.length} AĞ OLAYI`),
       ),
@@ -414,7 +445,7 @@
       const alertTypes = (item.alerts || []).map(alert => alert.type).join(", ");
       return h("tr", { key: `${item.agent_id}-${item.timestamp}-${index}` },
         h("td", null, formatTime(item.timestamp)),
-        h("td", null, `${item.hostname} / ${item.log_type}`),
+        h("td", null, `${item.hostname} / ${item.source || item.log_type}`),
         h("td", null, item.event_name || "log_line"),
         h("td", null, h(
           "span",
@@ -459,6 +490,93 @@
         onClick: onOpenTelemetry,
       }, "Tüm telemetriyi aç"),
     );
+  }
+
+  function LogSources({ sources, onChanged, onMessage }) {
+    const emptyForm = { title: "", log_type: LOG_TYPES[0][0], path: "" };
+    const [form, setForm] = useState(emptyForm);
+    const [open, setOpen] = useState(false);
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState("");
+    const update = key => event => setForm({ ...form, [key]: event.target.value });
+
+    async function submit(event) {
+      event.preventDefault();
+      setSaving(true);
+      setError("");
+      try {
+        const result = await request("/api/sources", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(form),
+        });
+        setForm(emptyForm);
+        setOpen(false);
+        onMessage(`${result.item.title} eklendi; dosyaya yazılan yeni satırlar izleniyor`);
+        await onChanged();
+      } catch (requestError) {
+        setError(requestError.message);
+      } finally {
+        setSaving(false);
+      }
+    }
+
+    async function remove(item) {
+      if (!window.confirm(`"${item.title}" artık izlenmesin mi? Geçmiş olay ve bulgular korunur.`)) return;
+      try {
+        await request(`/api/sources/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+        onMessage(`${item.title} kaldırıldı`);
+        await onChanged();
+      } catch (requestError) {
+        onMessage(requestError.message);
+      }
+    }
+
+    const cards = sources.map(item => h("article", { className: "metric", key: item.title },
+      h("div", { className: "source-head" },
+        h("span", null, item.title),
+        item.custom && h("button", {
+          type: "button",
+          className: "source-remove",
+          "aria-label": `${item.title} kaynağını kaldır`,
+          title: "Kaynağı kaldır",
+          onClick: () => remove(item),
+        }, "×")),
+      h("strong", null, item.event_count.toLocaleString("tr-TR")),
+      h("small", { className: "source-note", title: item.path || undefined },
+        item.last_seen
+          ? `Son kayıt ${new Date(item.last_seen).toLocaleString("tr-TR")}`
+          : "Henüz yeni kayıt yok"),
+      item.unmatched_count > 0 && h("small", { className: "source-note source-warning" },
+        `${item.unmatched_count.toLocaleString("tr-TR")} satır tanınmadı`),
+      item.simulated && h("small", { className: "source-tag" }, "SİMÜLASYON"),
+      item.custom && h("small", { className: "source-tag source-tag-custom" }, "EKLENEN")));
+
+    return h("section", { className: "source-section", "aria-label": "Log kaynakları" },
+      h("div", { className: "source-toolbar" },
+        h("p", null, "Kaynak başına okunan canlı kayıt sayısı"),
+        h("button", {
+          type: "button",
+          className: "button",
+          "aria-expanded": open,
+          onClick: () => { setOpen(!open); setError(""); },
+        }, open ? "Vazgeç" : "+ Log Kaynağı Ekle")),
+      open && h("form", { className: "source-form", onSubmit: submit },
+        h("label", null, "Ad", h("input", {
+          value: form.title, maxLength: 60, required: true, autoFocus: true,
+          placeholder: "Web sunucum", onChange: update("title"),
+        })),
+        h("label", null, "Log türü", h("select", { value: form.log_type, onChange: update("log_type") },
+          LOG_TYPES.map(([value, label]) => h("option", { key: value, value }, label)))),
+        h("label", { className: "source-path" }, "Dosya yolu", h("input", {
+          value: form.path, maxLength: 1024, required: true, spellCheck: false,
+          placeholder: "/var/log/nginx/access.log", onChange: update("path"),
+        })),
+        h("button", { className: "button button-primary", disabled: saving }, saving ? "Ekleniyor…" : "Ekle"),
+        h("p", { className: "source-help" },
+          "Dosya Sentinel'in çalıştığı bilgisayarda olmalıdır. Yalnızca eklendikten sonra yazılan satırlar okunur."),
+        error && h("div", { className: "telemetry-error source-error", role: "alert" }, error)),
+      h("div", { className: "metrics" }, cards));
   }
 
   function AttemptChart(intervals) {
@@ -666,7 +784,10 @@
   function App() {
     const [theme, setTheme] = useState(localStorage.getItem("sentinel-theme") || "dark");
     const [page, setPage] = useState("overview");
-    const [status, setStatus] = useState({ source_titles: [], sources: {} });
+    const [status, setStatus] = useState({ sources: {}, finding_opinions: [] });
+    const [logSources, setLogSources] = useState([]);
+    const [logMode, setLogMode] = useState("");
+    const [ruleRecommendations, setRuleRecommendations] = useState([]);
     const [liveFindings, setLiveFindings] = useState([]);
     const [incidents, setIncidents] = useState([]);
     const [audit, setAudit] = useState([]);
@@ -683,11 +804,9 @@
     const [selectedReport, setSelectedReport] = useState(null);
     const [analysisProgress, setAnalysisProgress] = useState(0);
     const [analysisRunning, setAnalysisRunning] = useState(false);
-    const [sourceProgress, setSourceProgress] = useState({});
-    const sourceCountRef = useRef(0);
+    const analysisCounts = useRef({ done: 0, total: 1 });
     const liveFindingsRequest = useRef({ loading: false, stale: false });
 
-    sourceCountRef.current = status.source_titles.length || sourceCountRef.current;
     const [modalClosing, setModalClosing] = useState(false);
     const [sortKey, setSortKey] = useState("timestamp");
     const [sortDirection, setSortDirection] = useState("desc");
@@ -719,6 +838,24 @@
       }
     }
 
+    async function loadSources() {
+      try {
+        const result = await request("/api/sources");
+        setLogSources(result.items);
+        setLogMode(result.log_mode);
+      } catch (error) {
+        setToast(error.message);
+      }
+    }
+
+    // Kaynak sayaçları yalnızca Genel Bakış açıkken yenilenir.
+    useEffect(() => {
+      if (page !== "overview") return undefined;
+      loadSources();
+      const timer = window.setInterval(loadSources, 4000);
+      return () => window.clearInterval(timer);
+    }, [page]);
+
     // Art arda gelen SSE olayları tek isteğe iner; istek sürerken gelen olay
     // kaybolmaz, bitince bir kez daha yüklenir.
     async function loadLiveFindings() {
@@ -732,10 +869,8 @@
         do {
           state.stale = false;
           const result = await request("/api/telemetry/findings");
-          setLiveFindings(result.items.map(item => ({
-            ...item,
-            timestamp: formatLocalTimestamp(item.timestamp),
-          })));
+          setLiveFindings(result.items.map(localizeFinding));
+          setRuleRecommendations(result.ban_recommendations);
         } while (state.stale);
       } catch (error) {
         setToast(error.message);
@@ -788,29 +923,12 @@
         if (data.type === "analysis_start") {
           setAnalysisRunning(true);
           setAnalysisProgress(0);
-          setSourceProgress({});
+          analysisCounts.current = { done: 0, total: Math.max(1, data.total) };
         }
-        if (data.type === "progress") {
-          setSourceProgress(previous => {
-            const next = { ...previous, [data.title]: Math.max(previous[data.title] || 0, Number(data.percent) || 0) };
-            const values = Object.values(next);
-            const sourceCount = sourceCountRef.current || values.length;
-            setAnalysisProgress(Math.round(values.reduce((sum, value) => sum + value, 0) / sourceCount));
-            return next;
-          });
-        }
-        if (data.type === "source_complete") {
-          setSourceProgress(previous => {
-            const next = { ...previous, [data.title]: 100 };
-            const values = Object.values(next);
-            const sourceCount = sourceCountRef.current || values.length;
-            setAnalysisProgress(Math.round(values.reduce((sum, value) => sum + value, 0) / sourceCount));
-            return next;
-          });
-          setStatus(previous => ({
-            ...previous,
-            sources: { ...previous.sources, [data.title]: data.result },
-          }));
+        if (data.type === "source_complete" || data.type === "source_error") {
+          const counts = analysisCounts.current;
+          counts.done += 1;
+          setAnalysisProgress(Math.min(100, Math.round(counts.done / counts.total * 100)));
         }
         if (data.type === "analysis_complete") loadStatus();
         if (data.type === "analysis_complete" || data.type === "analysis_error") {
@@ -823,11 +941,10 @@
 
     const reports = useMemo(() => {
       const grouped = new Map();
-      const findings = [
-        ...liveFindings,
-        ...Object.values(status.sources).flatMap(result => result.security_report || []),
-      ];
-      findings.forEach(item => {
+      const opinions = new Map((status.finding_opinions || []).map(item =>
+        [`${item.service}\n${item.message}`, item.feedback]));
+      liveFindings.forEach(finding => {
+        const item = { ...finding, feedback: opinions.get(`${finding.service}\n${finding.message}`) };
         const key = item.ip || item.remote_host || "Adres belirtilmedi";
         if (!grouped.has(key)) grouped.set(key, { address: key, entries: [], timestamp: "" });
         const report = grouped.get(key);
@@ -839,24 +956,26 @@
           (item.risk_score || 0) > (highest.risk_score || 0) ? item : highest);
         return {
           ...report,
-          live: report.entries.some(item => item.live),
           summary: [...new Set(report.entries.map(item => item.type))].join(", "),
           source: [...new Set(report.entries.map(item => item.source))].join(", "),
           severity: highestRiskEntry?.severity || "low",
           risk: Math.max(...report.entries.map(item => item.risk_score || 0)),
         };
       });
-    }, [status.sources, liveFindings]);
+    }, [status.finding_opinions, liveFindings]);
 
     const banRecommendations = useMemo(
-      () => mergeBanRecommendations(status.sources, bannedAddresses),
-      [status.sources, bannedAddresses],
+      () => mergeBanRecommendations([
+        ...ruleRecommendations,
+        ...Object.values(status.sources).flatMap(result => result.ban_recommendations || []),
+      ], bannedAddresses),
+      [ruleRecommendations, status.sources, bannedAddresses],
     );
     const recommendationByIp = new Map(banRecommendations.map(item => [item.ip, item]));
 
-    // Canlı akış, statik analizde olmayan kaynaklar da (auth.log, journald) getirebilir.
+    // Sonradan kaldırılan kaynakların geçmiş bulguları da filtrelenebilir.
     const reportSources = [...new Set([
-      ...status.source_titles,
+      ...logSources.map(item => item.title),
       ...liveFindings.map(item => item.source),
     ])];
 
@@ -911,7 +1030,7 @@
       setAnalysisProgress(0);
       try {
         await request("/api/analyze", { method: "POST" });
-        setToast("Analiz başlatıldı");
+        setToast("ML analizi başlatıldı");
       } catch (error) {
         setAnalysisRunning(false);
         setToast(error.message);
@@ -989,13 +1108,6 @@
 
     let content;
     if (page === "overview") {
-      const metricCards = status.source_titles.map(title =>
-        h("article", { className: "metric", key: title },
-          h("span", null, title),
-          h("strong", null, status.sources[title]?.parsed || 0),
-          analysisRunning && h("small", { className: "source-progress-label" },
-            `${sourceProgress[title] || 0}% okundu`)));
-
       const filterControls = h("div", { className: "event-filters" },
         h("input", { placeholder: "Arama", value: search, onChange: event => {
           setPageNumber(1);
@@ -1005,7 +1117,7 @@
           setPageNumber(1);
           setSource(event.target.value);
         } },
-          h("option", { value: "" }, "Tüm log türleri"),
+          h("option", { value: "" }, "Tüm kaynaklar"),
           ...reportSources.map(title => h("option", { key: title, value: title }, title))),
         h("select", { value: severity, onChange: event => {
           setPageNumber(1);
@@ -1041,7 +1153,6 @@
       const reportCell = (report, key) => {
         if (key === "address") {
           return h("td", { key, className: "ip" }, report.address,
-            report.live && h("span", { className: "badge live-badge" }, "CANLI"),
             recommendationByIp.has(report.address) && h("span", { className: "recommend-tag report-tag" }, "BAN ÖNERİLİYOR"));
         }
         if (key === "summary") return h("td", { key, className: "event-name", title: report.summary }, report.summary);
@@ -1087,11 +1198,15 @@
           h("div", null,
             h("p", { className: "breadcrumb" }, "Sentinel SOC / Genel Bakış"),
             h("h1", null, "Güvenlik Operasyon Merkezi"),
-            h("p", { className: "page-description" }, "Tüm log kaynakları için gerçek zamanlı tehdit görünürlüğü")),
+            h("p", { className: "page-description" }, "Canlı log kaynakları için gerçek zamanlı tehdit görünürlüğü")),
           analysisRunning
             ? h(AnalysisProgressRing)
-            : h("button", { className: "button button-primary", onClick: analyze }, "Analizi Başlat")),
-        h("section", { className: "metrics" }, metricCards),
+            : h("button", { className: "button button-primary", onClick: analyze }, "ML Analizini Başlat")),
+        logMode === "simulated" && h("div", { className: "simulation-note", role: "note" },
+          h("strong", null, "Simülasyon modu"),
+          " SİMÜLASYON etiketli kaynakların kayıtları sentetiktir. Eklediğiniz kaynaklar gerçek dosyaları izler; "
+            + "simülatörü kapatmak için SENTINEL_LOG_MODE=system ile başlatın."),
+        h(LogSources, { sources: logSources, onChanged: loadSources, onMessage: setToast }),
         h(OverviewLiveLogs, { onOpenTelemetry: () => setPage("telemetry") }),
         h("section", { className: "dashboard-grid" },
           BarChart("Kaynaklara Göre Şüpheli Davranış", reportSources.map(title => ({
@@ -1102,7 +1217,7 @@
             label,
             value: reports.filter(report => report.severity === label).length,
           })))),
-        Panel("Şüpheli Davranışlar", "Statik analiz ve canlı log bulguları · yeni bulgular anında eklenir",
+        Panel("Şüpheli Davranışlar", "Canlı log bulguları · yeni bulgular anında eklenir",
           h("div", null,
             filterControls,
             columnPicker,
@@ -1132,8 +1247,8 @@
       content = Panel("Audit Log", "Ban, incident, feedback ve model işlemleri", h("div", { className: "audit-list" }, auditRows));
     } else if (page === "models") {
       const modelRows = (models.length ? models : [{
-        id: "active-model-v7",
-        version: "isolationforest-v7",
+        id: "active-model-v8",
+        version: "isolationforest-v8",
         metrics: {},
         created_at: "Aktif",
       }]).map(item =>
@@ -1146,7 +1261,7 @@
         h("article", { className: "metric" }, h("span", null, "ML Anomali"), h("strong", null, mlAnomalies.length)),
         h("article", { className: "metric" }, h("span", null, "Yüksek Risk"), h("strong", null, mlAnomalies.filter(item => item.risk_level === "high").length)),
         h("article", { className: "metric" }, h("span", null, "Ban Önerisi"), h("strong", null, banRecommendations.length)),
-        h("article", { className: "metric" }, h("span", null, "Model Versiyonu"), h("strong", null, "7")));
+        h("article", { className: "metric" }, h("span", null, "Model Versiyonu"), h("strong", null, "8")));
       const anomalyRows = mlAnomalies.slice(0, 50).map((item, index) =>
         h("div", { className: "ml-anomaly-row", key: `${item.timestamp}-${index}` },
           h("div", null,
@@ -1156,8 +1271,20 @@
           h("p", null, item.message),
           h("small", null, item.reason),
           feedbackOpinion(item.feedback)));
+      const trainingRows = Object.values(status.sources).map(({ title, training }) =>
+        h("div", { className: "audit-row", key: title },
+          h("strong", null, title),
+          h("span", null, training.ready
+            ? `${training.rows} kayıtla eğitildi`
+            : `Veri toplanıyor: ${training.rows}/${training.required_rows} kayıt, `
+              + `${training.span_minutes}/${training.required_minutes} dakika`),
+          h("small", null, training.ready ? "HAZIR" : "ÖNERİ ÜRETMEZ")));
       content = h("div", null,
         anomalySummary,
+        Panel("Kaynaklara Göre Eğitim", "Yeterli canlı kaydı olmayan kaynak için ML önerisi üretilmez",
+          h("div", { className: "audit-list" }, trainingRows.length
+            ? trainingRows
+            : h("div", { className: "empty" }, "Genel Bakış'tan ML analizini başlatın"))),
         Panel("Model Kayıtları", "Versiyon ve Precision / Recall / false-positive kayıtları",
           h("div", { className: "audit-list" }, modelRows)),
         Panel("ML Anomali Tahminleri", "IsolationForest tarafından bulunan nadir davranışlar",
@@ -1207,10 +1334,10 @@
             h("p", { className: "page-description" }, "Banlı IP kayıtları ve kaldırma işlemleri")),
           h("button", { className: "button", onClick: loadBans }, "Yenile")),
         h("div", { className: "ban-recommendations" },
-          Panel("Ban Önerileri", "Son statik analizden · önce kesin kural bulguları, sonra ML skoru yüksek olanlar",
+          Panel("Ban Önerileri", "Önce canlı kural bulguları, sonra son ML analizinde skoru yüksek olanlar",
             h("div", { className: "ban-list" }, recommendationRows.length
               ? recommendationRows
-              : h("div", { className: "empty" }, "Bekleyen öneri yok; öneriler analiz tamamlanınca oluşur")),
+              : h("div", { className: "empty" }, "Bekleyen öneri yok")),
             h("span", { className: "badge" }, `${banRecommendations.length} ÖNERİ`))),
         Panel("Banlı IP'ler", `${banItems.length} aktif kayıt`,
           h("div", { className: "table-scroll" },

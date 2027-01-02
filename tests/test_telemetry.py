@@ -183,6 +183,37 @@ class TelemetryApiTests(unittest.TestCase):
         )
         self.assertEqual((items[0]["severity"], items[0]["risk_score"]), ("high", 73))
 
+    def test_brute_force_finding_has_attempt_chart_and_rule_based_ban_recommendation(self):
+        lines = [f"Dec 30 12:{minute:02}:{second:02} host sshd[1]: Failed password for user{second} "
+                 f"from {ip} port 22 ssh2"
+                 for ip in ("8.8.8.8", "10.0.0.5") for minute, count in ((1, 6), (7, 3)) for second in range(count)]
+        self._ingest([{**item, "utc_offset_minutes": 0} for item in self._log_batch("ssh", lines)])
+        result = self.client.get("/api/telemetry/findings").json()
+        item, = [item for item in result["items"] if item["ip"] == "8.8.8.8"]
+        self.assertEqual([(entry["start"][11:16], entry["count"]) for entry in item["attempts_by_interval"]],
+                         [("12:00", 6), ("12:05", 3)])
+        self.assertEqual((len(item["activities"]), item["activities"][0]["username"]), (9, "user0"))
+        # İç ağ adresi bulgu olarak görünür ama banlanması önerilmez; ML analizi gerekmez.
+        recommendation, = result["ban_recommendations"]
+        self.assertEqual((recommendation["ip"], recommendation["confirmed"]), ("8.8.8.8", True))
+
+    def test_mistyped_password_is_not_reported_and_pam_line_is_not_duplicated(self):
+        prefix = "Dec 30 12:00:00 host sshd[1]: "
+        failed = prefix + "Failed password for bob from 1.2.3.4 port 22 ssh2"
+        pam = prefix + "pam_unix(sshd:auth): authentication failure; logname= rhost=1.2.3.4  user=bob"
+        for lines, expected in (
+            ([pam, failed], []),
+            ([pam, failed] * 3, ["failed_login"]),
+            ([pam, failed] * 5, ["BRUTE_FORCE"]),
+            ([pam] * 3, ["pam_authentication_failures"]),
+        ):
+            store = TelemetryStore()
+            try:
+                store.ingest_batch(self._log_batch("ssh", lines))
+                self.assertEqual([item["type"] for item in store.findings()["items"]], expected)
+            finally:
+                store.close()
+
     def test_old_log_read_at_once_does_not_become_brute_force(self):
         # Saatlere yayılmış 10 hatalı parola, --from-start ile tek seferde okunur.
         lines = [f"Dec 30 {hour:02}:00:00 host sshd[1]: Failed password for bob from 203.0.113.10 port 22 ssh2"

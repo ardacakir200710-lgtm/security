@@ -4,7 +4,6 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 
-from config import LOG_YEARS
 from ip_utils import normalize_ip
 
 from .regex_patterns import (
@@ -78,17 +77,13 @@ def _build_log(service, timestamp, level, event, message, *, source=None,
     }
 
 
-def _parse_syslog_timestamp(value, year=None, now=None):
+def _parse_syslog_timestamp(value, now=None):
     """Yılsız syslog tarihini çevirir."""
-    return _parse_yearless_timestamp(value, "%b %d %H:%M:%S", year, now)
+    return _parse_yearless_timestamp(value, "%b %d %H:%M:%S", now)
 
 
-def _parse_yearless_timestamp(value, value_format, year=None, now=None):
-    """Yılsız tarihi çevirir; yıl verilmezse gelecekte kalmayan en yakın yılı seçer."""
-    # Yıl config.LOG_YEARS içinde tanımlıysa tahmine gerek yoktur.
-    if year is not None:
-        return datetime.strptime(f"{year} {value}", f"%Y {value_format}")
-
+def _parse_yearless_timestamp(value, value_format, now=None):
+    """Yılsız tarihi çevirir; gelecekte kalmayan en yakın yılı seçer."""
     # Sunucu saatleri arasındaki küçük farklar için bir günlük pay bırakılır.
     latest_allowed = (now or datetime.now()) + timedelta(days=1)
     # Bu yıldan başlayıp geriye doğru, tarihi geçerli kılan ilk yılı arar.
@@ -153,11 +148,11 @@ def _classify_ssh(message):
 
 # Her parse_* fonksiyonu aynı yolu izler: satırı kalıpla eşleştir, tarihi çevir,
 # olay türünü belirle, ortak biçimde kayıt döndür. Eşleşme yoksa None döner.
-def parse_ssh(line, year=None):
+def parse_ssh(line):
     match = SYSLOG_PATTERN.match(line)
     if not match:
         return None
-    timestamp = _parse_syslog_timestamp(match.group("timestamp"), year)
+    timestamp = _parse_syslog_timestamp(match.group("timestamp"))
     original_message = match.group("message")
     message, repeat = _unwrap_repeated(original_message)
     event, level, fields = _classify_ssh(message)
@@ -209,7 +204,7 @@ def _apache_client(message, has_port):
     return normalize_ip(client), None
 
 
-def parse_apache(line, year=None):
+def parse_apache(line):
     access_match = APACHE_ACCESS_PATTERN.match(line)
     if access_match:
         timestamp = datetime.strptime(
@@ -307,11 +302,11 @@ def _parse_sshd_signal(service, process, timestamp, original_message, message, r
     return log
 
 
-def parse_linux(line, year=None):
+def parse_linux(line):
     match = SYSLOG_PATTERN.match(line)
     if not match:
         return None
-    timestamp = _parse_syslog_timestamp(match.group("timestamp"), year)
+    timestamp = _parse_syslog_timestamp(match.group("timestamp"))
     process = match.group("process")
     original_message = match.group("message")
     message, repeat = _unwrap_repeated(original_message)
@@ -336,7 +331,7 @@ def parse_linux(line, year=None):
     return _build_log("linux", timestamp, level, event, original_message, repeat=repeat, **fields)
 
 
-def parse_journal(line, year=None):
+def parse_journal(line):
     match = JOURNAL_PATTERN.match(line)
     if not match:
         return None
@@ -396,7 +391,7 @@ def _hdfs_event(message, level):
     return "hdfs_event"
 
 
-def parse_hdfs(line, year=None):
+def parse_hdfs(line):
     match = HDFS_PATTERN.match(line)
     if not match:
         return None
@@ -433,7 +428,7 @@ def _windows_event(message, level):
     return "windows_event"
 
 
-def parse_windows(line, year=None):
+def parse_windows(line):
     match = WINDOWS_PATTERN.match(line)
     if not match:
         return None
@@ -470,11 +465,11 @@ def _android_event(message, level):
     return "android_event"
 
 
-def parse_android(line, year=None):
+def parse_android(line):
     match = ANDROID_PATTERN.match(line)
     if not match:
         return None
-    timestamp = _parse_yearless_timestamp(match.group("timestamp"), "%m-%d %H:%M:%S.%f", year)
+    timestamp = _parse_yearless_timestamp(match.group("timestamp"), "%m-%d %H:%M:%S.%f")
     level_code = match.group("level")
     level = ANDROID_LEVELS[level_code]
     message = match.group("message").strip()
@@ -503,7 +498,7 @@ def _bgl_event(message, level):
     return "bgl_event"
 
 
-def parse_bgl(line, year=None):
+def parse_bgl(line):
     match = BGL_PATTERN.match(line)
     if not match:
         return None
@@ -567,11 +562,8 @@ def timestamp_is_utc(log_type, line):
     )
 
 
-def parse_line(log_type, line, *, live=False):
-    """Satırı ayrıştırır; biçimi tanınmayan veya tarihi geçersiz satırda None döndürür.
-
-    LOG_YEARS örnek dosyaların yılıdır; live=True iken kullanılmaz.
-    """
+def parse_line(log_type, line):
+    """Satırı ayrıştırır; biçimi tanınmayan veya tarihi geçersiz satırda None döndürür."""
     stripped = line.strip()
     if stripped.startswith("{"):
         try:
@@ -582,7 +574,7 @@ def parse_line(log_type, line, *, live=False):
     if parse is None:
         return None
     try:
-        return parse(stripped, year=None if live else LOG_YEARS.get(log_type))
+        return parse(stripped)
     # strptime geçersiz tarihte ValueError verir. Tek bozuk satır tüm analizi
     # durdurmasın diye satır "eşleşmedi" sayılır.
     except ValueError:

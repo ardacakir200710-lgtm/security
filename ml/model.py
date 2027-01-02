@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+from datetime import timedelta
 from pathlib import Path
 
 import numpy
@@ -24,7 +25,6 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from detector import TIME_WINDOW, is_suspicious
 from ip_utils import is_public_ip
-from parser import parse_line
 
 # Rakam içeren kelimeler (PID, port, IP, blok numarası) modele tek bir işaret olarak
 # verilir; yoksa sözlük, satırın türünü anlatmayan rastgele sayılarla dolar.
@@ -53,6 +53,25 @@ MIN_KNOWN_TERMS = 0.5
 MIN_DRIFT_ROWS = 50
 # Tahminde aynı anda yoğun matrise çevrilen satır sayısı; büyük loglarda belleği sınırlar.
 SCORE_CHUNK_ROWS = 1024
+
+
+# Az veya kısa süreli veride sıradan satırlar "nadir" görünür. Bir kaynak bu iki eşiği
+# de geçene kadar modeli kurulmaz ve hakkında hiçbir ML önerisi üretilmez.
+MIN_TRAINING_ROWS = 500
+MIN_TRAINING_SPAN = timedelta(hours=1)
+
+
+def training_progress(logs):
+    """Kaynağın eğitim eşiklerine göre durumu; kayıtlar zaman sırasında olmak zorunda değildir."""
+    timestamps = [log["timestamp"] for log in logs]
+    span = max(timestamps) - min(timestamps) if timestamps else timedelta(0)
+    return {
+        "ready": len(logs) >= MIN_TRAINING_ROWS and span >= MIN_TRAINING_SPAN,
+        "rows": len(logs),
+        "required_rows": MIN_TRAINING_ROWS,
+        "span_minutes": int(span.total_seconds() // 60),
+        "required_minutes": int(MIN_TRAINING_SPAN.total_seconds() // 60),
+    }
 
 
 class ModelLoadError(Exception):
@@ -185,7 +204,7 @@ def _numeric_features(log):
 
 
 class _SourceModel:
-    """Tek bir log türünün özellik dönüştürücüleri, modeli ve eşiği."""
+    """Tek bir log kaynağının özellik dönüştürücüleri, modeli ve eşiği."""
 
     def __init__(self, logs):
         # TF-IDF: mesajdaki kelimeleri, ne kadar ayırt edici olduklarına göre sayıya çevirir.
@@ -299,7 +318,7 @@ def _address_features(logs):
 
 
 class _AddressModel:
-    """Tek bir log türündeki adreslerin davranışını karşılaştırır."""
+    """Tek bir log kaynağındaki adreslerin davranışını karşılaştırır."""
 
     def __init__(self, groups):
         matrix = self._matrix(groups)
@@ -347,7 +366,7 @@ class _AddressModel:
 
 class LogAnomalyModel:
     # Özellikler veya kayıt biçimi değiştiğinde eğitim şemasını yeniden tanımlar.
-    MODEL_VERSION = 7
+    MODEL_VERSION = 8
 
     def __init__(self, model_path=None):
         # Yol verilmezse model yalnızca bellekte kalır.
@@ -359,51 +378,47 @@ class LogAnomalyModel:
         self.supervised_models = {}
         self.last_metrics = {}
 
-    def train(self, log_files, save=True):
-        """Her log türü için ayrı model eğitir: kaynakların biçimleri karşılaştırılamaz."""
-        # Parmak izi okumadan önce alınır: eğitim sürerken değişen dosya sonraki yüklemede fark edilir.
-        self.fingerprint = self._fingerprint(log_files)
-        logs_by_type = {}
-        for log_type, path in log_files.values():
-            path = Path(path)
-            if not path.is_file():
+    def train(self, logs_by_source, save=True):
+        """Her kaynak için ayrı model eğitir; yeterli verisi olmayan kaynak atlanır."""
+        self.fingerprint = self._fingerprint(logs_by_source)
+        self.source_models, self.address_models = {}, {}
+        self.trained_rows = 0
+        for title, logs in logs_by_source.items():
+            if not training_progress(logs)["ready"]:
                 continue
-            with path.open("r", encoding="utf-8", errors="replace") as handle:
-                parsed_logs = [log for log in (parse_line(log_type, line) for line in handle) if log]
-            if parsed_logs:
-                # Aynı türden birden fazla dosya varsa kayıtları birleştirilir.
-                logs_by_type.setdefault(log_type, []).extend(parsed_logs)
-        if not logs_by_type:
-            raise ValueError("Eğitim için kullanılabilir kayıt bulunamadı")
-
-        self.source_models = {log_type: _SourceModel(logs) for log_type, logs in logs_by_type.items()}
-        self.address_models = {}
-        for log_type, logs in logs_by_type.items():
+            try:
+                self.source_models[title] = _SourceModel(logs)
+            except ValueError:  # Mesajlarda kullanılabilir kelime yok (ör. yalnızca noktalama).
+                continue
             groups = _group_by_address(logs)
             if len(groups) >= MIN_ADDRESSES:
-                self.address_models[log_type] = _AddressModel(groups)
-        self.trained_rows = sum(len(logs) for logs in logs_by_type.values())
+                self.address_models[title] = _AddressModel(groups)
+            self.trained_rows += len(logs)
         if save and self.model_path:
             self.save()
         return self
 
     @classmethod
-    def _fingerprint(cls, log_files):
-        """Eğitim verisinin özeti; loglar değişince kayıtlı model geçersiz sayılır."""
-        sources = []
-        for log_type, path in log_files.values():
-            if Path(path).is_file():
-                with Path(path).open("rb") as handle:
-                    sources.append(f"{log_type}:{hashlib.file_digest(handle, 'sha256').hexdigest()}")
-        return hashlib.sha256("\n".join([str(cls.MODEL_VERSION), *sorted(sources)]).encode()).hexdigest()
+    def _fingerprint(cls, logs_by_source):
+        """Eğitim verisinin özeti; yeni kayıt gelince kayıtlı model geçersiz sayılır."""
+        digest = hashlib.sha256(str(cls.MODEL_VERSION).encode())
+        for title, logs in sorted(logs_by_source.items()):
+            digest.update(json.dumps([title, logs], default=str, sort_keys=True).encode())
+        return digest.hexdigest()
 
     def save(self):
         """Modeli pickle içermeyen bir .npz dosyasına yazar."""
         arrays = {}
+        # Kaynak adını kullanıcı belirler; dizi adlarında yerine sıra numarası kullanılır.
+        titles = list(self.source_models)
         for kind, models in (("source", self.source_models), ("address", self.address_models)):
-            for log_type, model in models.items():
-                arrays.update({f"{kind}/{log_type}/{name}": value for name, value in model.state().items()})
-        meta = {"version": self.MODEL_VERSION, "fingerprint": self.fingerprint, "trained_rows": self.trained_rows}
+            for title, model in models.items():
+                index = titles.index(title)
+                arrays.update({f"{kind}/{index}/{name}": value for name, value in model.state().items()})
+        meta = {
+            "version": self.MODEL_VERSION, "fingerprint": self.fingerprint,
+            "trained_rows": self.trained_rows, "titles": titles,
+        }
         self.model_path.parent.mkdir(parents=True, exist_ok=True)
         # Önce geçici dosyaya yazılır; yarım kalan kayıt eski modeli bozmaz.
         temporary = self.model_path.with_name(f"{self.model_path.name}.{os.getpid()}.tmp")
@@ -414,7 +429,7 @@ class LogAnomalyModel:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def load(self, log_files):
+    def load(self, logs_by_source):
         """Kayıtlı modeli yükler; model bu loglarla eğitilmediyse ModelLoadError verir."""
         if not self.model_path or not self.model_path.is_file():
             raise ModelLoadError("Kayıtlı model yok")
@@ -424,13 +439,13 @@ class LogAnomalyModel:
                 meta = json.loads(str(archive["meta"]))
                 if meta["version"] != self.MODEL_VERSION:
                     raise ModelLoadError("Kayıtlı model eski bir sürüme ait")
-                if meta["fingerprint"] != self._fingerprint(log_files):
+                if meta["fingerprint"] != self._fingerprint(logs_by_source):
                     raise ModelLoadError("Loglar model eğitildikten sonra değişmiş")
                 states = {"source": {}, "address": {}}
                 for key in archive.files:
                     if key != "meta":
-                        kind, log_type, name = key.split("/")
-                        states[kind].setdefault(log_type, {})[name] = archive[key]
+                        kind, index, name = key.split("/")
+                        states[kind].setdefault(meta["titles"][int(index)], {})[name] = archive[key]
             source_models = {key: _SourceModel.from_state(state) for key, state in states["source"].items()}
             address_models = {key: _AddressModel.from_state(state) for key, state in states["address"].items()}
             trained_rows = int(meta["trained_rows"])
@@ -442,20 +457,19 @@ class LogAnomalyModel:
         self.trained_rows, self.fingerprint = trained_rows, meta["fingerprint"]
         return self
 
-    def predict_batch(self, log_type, logs):
-        """Aynı türden kayıtlar için, kayıtlarla aynı sırada tahmin listesi döndürür."""
+    def predict_batch(self, title, logs):
+        """Aynı kaynağın kayıtları için, kayıtlarla aynı sırada tahmin listesi döndürür."""
         if not logs:
             return []
-        if log_type not in self.source_models:
-            raise ValueError(f"'{log_type}' için eğitilmiş model yok")
-        # Kaydın türüne ait model kullanılır; zip ile her kayıt kendi skoruyla eşlenir.
-        scores = self.source_models[log_type].scores(logs)
+        if title not in self.source_models:
+            raise ValueError(f"'{title}' için eğitilmiş model yok")
+        scores = self.source_models[title].scores(logs)
         return [self._prediction(log, score) for log, score in zip(logs, scores)]
 
-    def predict_addresses(self, log_type, logs):
+    def predict_addresses(self, title, logs):
         """Olağandışı davranan adresleri {adres: skor} olarak döndürür."""
         groups = _group_by_address(logs)
-        model = self.address_models.get(log_type)
+        model = self.address_models.get(title)
         return model.suspicious_addresses(groups) if model and groups else {}
 
     def train_supervised(self, feedback):

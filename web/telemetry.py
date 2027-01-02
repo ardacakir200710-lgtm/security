@@ -10,13 +10,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from config import SIMULATED_LOG_FILES
 from detector import FAILED_EVENTS, Detector, is_suspicious, mitre_for_event
-from ip_utils import is_bannable_ip, normalize_ip
+from ip_utils import is_bannable_ip, is_public_ip, normalize_ip
 from parser import parse_line
 from parser.parser import PARSERS, timestamp_is_utc
 
 from .analysis import SEVERITY_BY_LEVEL, is_reportable, score_finding
+from .live_logs import default_source
 
 MAX_BATCH_SIZE = 100
 MAX_BODY_SIZE = 1024 * 1024
@@ -27,8 +27,13 @@ MAX_AGENTS = 250
 MAX_NETWORK_KEYS = 5000
 MAX_FIRED_KEYS = 2000
 MAX_FINDINGS = 500
-# Log türü -> panelde statik analizle ortak kullanılan kaynak adı ("ssh" -> "OpenSSH").
-SOURCE_TITLES = {log_type: title for title, (log_type, _) in SIMULATED_LOG_FILES.items()}
+# Brute-force bulgusunun detayında saklanan en fazla deneme ve 5 dakikalık aralık sayısı.
+MAX_ACTIVITIES = 50
+MAX_ATTEMPT_INTERVALS = 288
+TOP_ATTEMPT_INTERVALS = 5
+ATTEMPT_INTERVAL_MINUTES = 5
+# Artırılınca _migrate_database eski kayıtları bir kez yeni biçime çevirir.
+SCHEMA_VERSION = 1
 OFFLINE_AFTER = timedelta(seconds=45)
 NETWORK_WINDOW = timedelta(seconds=60)
 CONNECTION_BURST_THRESHOLD = 30
@@ -105,7 +110,7 @@ def _event_search_text(item):
     fields = (
         "event_type", "agent_id", "hostname", "protocol", "local_ip",
         "local_port", "remote_ip", "remote_port", "pid", "process_name",
-        "status", "event_name", "severity", "message", "line", "log_type",
+        "status", "event_name", "severity", "message", "line", "log_type", "source",
     )
     parts = [str(item.get(field) or "") for field in fields]
     for alert in item.get("alerts", ()):
@@ -145,17 +150,23 @@ def _normalize_record(record: Any) -> dict:
 
     if kind == "log_line":
         log_type = _text(record.get("log_type"), "log_type", 30).lower()
-        line = _text(record.get("line"), "line", 16384)
         if log_type not in PARSERS:
             raise TelemetryError(422, f"Desteklenmeyen log_type: {log_type}")
-        parsed = parse_line(log_type, line, live=True)
-        if parsed is None:
-            raise TelemetryError(400, "Log satırı desteklenen biçimde ayrıştırılamadı")
+        source = record.get("source")
+        source = default_source(log_type) if source is None else _text(source, "source", 60)
+        line = record.get("line")
+        if not isinstance(line, str) or len(line) > 16384:
+            raise TelemetryError(422, "line en fazla 16384 karakterlik metin olmalıdır")
+        line = line.strip()
+        # Tanınmayan satır hata değildir: reddedilseydi aynı gruptaki geçerli kayıtlar da kaybolurdu.
+        readable = line and not any(ord(char) < 32 and char != "\t" for char in line)
         normalized.update({
-            "log_type": log_type, "line": line, "parsed": parsed,
+            "log_type": log_type, "source": source, "line": line,
+            "parsed": parse_line(log_type, line) if readable else None,
             "utc_offset": _utc_offset(record.get("utc_offset_minutes")),
         })
-        normalized["event_time"] = _line_time(normalized)
+        if normalized["parsed"] is not None:
+            normalized["event_time"] = _line_time(normalized)
         return normalized
 
     protocol = _text(record.get("protocol"), "protocol", 8).upper()
@@ -201,7 +212,7 @@ class TelemetryStore:
         self._network_windows = OrderedDict()
         self._network_event_sequence = 0
         self._fired_alerts = OrderedDict()
-        # (ajan, log türü, adres, olay) -> canlı şüpheli davranış özeti.
+        # (ajan, kaynak adı, adres, olay) -> canlı şüpheli davranış özeti.
         self._findings = OrderedDict()
         self._findings_version = 0
         self._changed_findings = OrderedDict()
@@ -210,6 +221,8 @@ class TelemetryStore:
         self._total_events = 0
         self._total_alerts = 0
         self._last_updated = None
+        # Kaynak adı -> okunan ve tanınmayan satır sayıları, son kayıt zamanı.
+        self._sources = {}
         if db_path is None:
             self._db_path = None
             self._db = sqlite3.connect(":memory:", check_same_thread=False)
@@ -222,6 +235,7 @@ class TelemetryStore:
                 os.chmod(self._db_path, 0o600)
         self._db.execute("PRAGMA busy_timeout = 5000")
         self._initialize_database()
+        self._migrate_database()
         self._load_persisted_state()
 
     def _initialize_database(self):
@@ -251,14 +265,53 @@ class TelemetryStore:
                     finding_json TEXT NOT NULL,
                     updated_order INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS telemetry_sources (
+                    title TEXT PRIMARY KEY,
+                    event_count INTEGER NOT NULL,
+                    unmatched_count INTEGER NOT NULL,
+                    last_seen TEXT
+                );
                 CREATE TABLE IF NOT EXISTS telemetry_metadata (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
             """)
 
+    def _migrate_database(self):
+        """Kaynak adı tutmayan eski kayıtları, log türünün varsayılan kaynağına bağlar."""
+        with self._db:
+            if self._db.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                return
+            counts = {}
+            for weight, event_json in self._db.execute(
+                "SELECT event_weight, event_json FROM telemetry_events",
+            ):
+                event = json.loads(event_json)
+                if event["event_type"] == "log_line":
+                    title = default_source(event["log_type"])
+                    count, last_seen = counts.get(title, (0, ""))
+                    counts[title] = (count + weight, max(last_seen, event.get("received_at") or ""))
+            self._db.executemany(
+                "INSERT OR REPLACE INTO telemetry_sources VALUES (?, ?, 0, ?)",
+                [(title, count, last_seen or None) for title, (count, last_seen) in counts.items()],
+            )
+            for old_key, in self._db.execute("SELECT finding_key FROM telemetry_findings").fetchall():
+                agent_id, log_type, address, event_type = json.loads(old_key)
+                self._db.execute(
+                    "UPDATE telemetry_findings SET finding_key = ? WHERE finding_key = ?",
+                    (json.dumps((agent_id, default_source(log_type), address, event_type),
+                                ensure_ascii=False), old_key),
+                )
+            self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
     def _load_persisted_state(self):
         with self._lock:
+            for title, event_count, unmatched_count, last_seen in self._db.execute(
+                "SELECT title, event_count, unmatched_count, last_seen FROM telemetry_sources",
+            ):
+                self._sources[title] = {
+                    "event_count": event_count, "unmatched_count": unmatched_count, "last_seen": last_seen,
+                }
             self._total_events = self._db.execute(
                 "SELECT COALESCE(SUM(event_weight), 0) FROM telemetry_events",
             ).fetchone()[0]
@@ -317,6 +370,27 @@ class TelemetryStore:
             "agent_json = excluded.agent_json, updated_order = excluded.updated_order",
             (agent_id, json.dumps(agent, ensure_ascii=False), self._agent_sequence),
         )
+
+    def _count_source(self, title, now, *, events=0, unmatched=0):
+        source = self._sources.setdefault(
+            title, {"event_count": 0, "unmatched_count": 0, "last_seen": None})
+        source["event_count"] += events
+        source["unmatched_count"] += unmatched
+        source["last_seen"] = now.isoformat(timespec="seconds")
+        self._db.execute(
+            "INSERT OR REPLACE INTO telemetry_sources VALUES (?, ?, ?, ?)",
+            (title, source["event_count"], source["unmatched_count"], source["last_seen"]),
+        )
+
+    def source_stats(self):
+        with self._lock:
+            return {title: dict(source) for title, source in self._sources.items()}
+
+    def forget_source(self, title):
+        """Silinen kaynağın sayacını kaldırır; olay ve bulgu geçmişi korunur."""
+        with self._lock, self._db:
+            self._sources.pop(title, None)
+            self._db.execute("DELETE FROM telemetry_sources WHERE title = ?", (title,))
 
     def _persist_last_updated(self):
         self._db.execute(
@@ -417,6 +491,13 @@ class TelemetryStore:
             self._persist_last_updated()
             return 0
 
+        if record["event_type"] == "log_line" and record["parsed"] is None:
+            # Satırın içeriği saklanmaz; yalnızca kaç satırın tanınmadığı gösterilir.
+            self._count_source(record["source"], now, unmatched=1)
+            self._persist_agent(record["agent_id"], agent)
+            self._persist_last_updated()
+            return 0
+
         # Ağ olaylarında zaman, ajanın bağlantıyı gördüğü andır; log satırlarında satırda yazandır.
         event_time = record.get("event_time", record["timestamp_dt"])
         if record["event_type"] == "network":
@@ -506,6 +587,7 @@ class TelemetryStore:
                 "message": parsed.get("message") or record["line"],
                 "line": record["line"],
                 "log_type": record["log_type"],
+                "source": record["source"],
                 "alerts": new_alerts,
                 "alert": bool(new_alerts),
             }
@@ -514,6 +596,8 @@ class TelemetryStore:
         self._events.append(entry)
         event_weight = record["parsed"].get("repeat", 1) if record["event_type"] == "log_line" else 1
         self._total_events += event_weight
+        if record["event_type"] == "log_line":
+            self._count_source(record["source"], now, events=event_weight)
         agent["event_count"] += event_weight
         self._db.execute(
             "INSERT INTO telemetry_events(agent_id, event_id, event_weight, event_json) "
@@ -541,6 +625,7 @@ class TelemetryStore:
             finding["count"] += repeat
             finding["base_severity"] = SEVERITY_BY_LEVEL.get(parsed.get("level"), "medium")
             if event_type == "failed_login":
+                self._record_attempt(finding, parsed, event_time, repeat)
                 alarm = detector.brute_force_alarms.get((parsed["service"], address))
                 if alarm:
                     finding["type"] = "BRUTE_FORCE"
@@ -548,7 +633,7 @@ class TelemetryStore:
                     finding["attempts_in_window"] = alarm["attempts"]
                     finding["window_seconds"] = int(detector.window.total_seconds())
             self._changed_findings[(
-                record["agent_id"], record["log_type"], address, event_type,
+                record["agent_id"], record["source"], address, event_type,
             )] = None
         for alert in detector.triggered_rules:
             finding = self._touch_finding(
@@ -560,12 +645,32 @@ class TelemetryStore:
             finding["severity"] = alert["severity"]
             finding["risk_score"] = alert["risk_score"]
             self._changed_findings[(
-                record["agent_id"], record["log_type"],
+                record["agent_id"], record["source"],
                 alert["ip"] or alert["remote_host"], alert["type"],
             )] = None
 
+    @staticmethod
+    def _record_attempt(finding, parsed, event_time, repeat):
+        """Brute-force detayındaki grafik ve aktivite tablosu için denemeyi saklar."""
+        start = event_time.replace(
+            minute=event_time.minute // ATTEMPT_INTERVAL_MINUTES * ATTEMPT_INTERVAL_MINUTES,
+            second=0, microsecond=0,
+        ).isoformat()
+        attempts = finding.setdefault("attempts", {})
+        attempts[start] = attempts.get(start, 0) + repeat
+        if len(attempts) > MAX_ATTEMPT_INTERVALS:
+            del attempts[min(attempts)]
+        activities = finding.setdefault("activities", [])
+        activities.append({
+            "timestamp": event_time.isoformat(timespec="seconds"),
+            "username": parsed.get("username"),
+            "attempts": repeat,
+            "message": str(parsed.get("message") or "")[:300],
+        })
+        del activities[:-MAX_ACTIVITIES]
+
     def _touch_finding(self, record, event_type, parsed, address, event_time, message, **extra):
-        key = (record["agent_id"], record["log_type"], address, event_type)
+        key = (record["agent_id"], record["source"], address, event_type)
         finding = self._findings.get(key)
         if finding is None:
             if len(self._findings) >= MAX_FINDINGS:
@@ -578,7 +683,8 @@ class TelemetryStore:
             finding = self._findings[key] = {
                 "type": event_type,
                 "mitre": mitre_for_event(event_type),
-                "source": SOURCE_TITLES.get(record["log_type"], record["log_type"]),
+                "source": record["source"],
+                "log_type": record["log_type"],
                 "service": parsed["service"],
                 "ip": parsed.get("ip"),
                 "remote_host": address,
@@ -603,24 +709,51 @@ class TelemetryStore:
             return self._findings_version
 
     def findings(self):
-        """Canlı bulguları statik analizdeki security_report biçiminde döndürür."""
+        """Canlı bulguları ve kesin kural bulgularına dayanan ban önerilerini döndürür."""
         with self._lock:
-            entries = [(key, dict(finding)) for key, finding in reversed(self._findings.items())]
+            entries = [
+                (key, {
+                    **finding,
+                    "attempts": dict(finding.get("attempts", {})),
+                    "activities": list(finding.get("activities", [])),
+                })
+                for key, finding in reversed(self._findings.items())
+            ]
         event_types = {}
-        for (agent_id, log_type, address, event_type), _ in entries:
-            event_types.setdefault((agent_id, log_type, address), set()).add(event_type)
+        for (agent_id, source, address, event_type), _ in entries:
+            event_types.setdefault((agent_id, source, address), set()).add(event_type)
         items = []
+        recommendations = []
         for key, item in entries:
             base_severity = item.pop("base_severity", None)
             related = event_types[key[:3]]
             if not is_reportable(key[3], item["count"], related, item["type"] == "BRUTE_FORCE"):
                 continue
             if "risk_score" not in item:
+                # Kullanıcının eklediği kaynak, kendi log türünün güvenilirliğiyle puanlanır.
+                reliability_title = default_source(item["log_type"]) if "log_type" in item else item["source"]
                 item["risk_score"], item["severity"] = score_finding(
-                    base_severity, item["count"], item["source"], len(related),
+                    base_severity, item["count"], reliability_title, len(related),
                 )
+            attempts, activities = item.pop("attempts"), item.pop("activities")
+            if item["type"] == "BRUTE_FORCE":
+                busiest = sorted(attempts.items(), key=lambda entry: (-entry[1], entry[0]))
+                item["attempts_by_interval"] = [
+                    {"start": start, "minutes": ATTEMPT_INTERVAL_MINUTES, "count": count}
+                    for start, count in busiest[:TOP_ATTEMPT_INTERVALS]
+                ]
+                item["activities"] = sorted(activities, key=lambda activity: activity["timestamp"])
+                # İç ağ adreslerini banlamak kendi sistemlerimizi keser.
+                if is_public_ip(item["ip"]):
+                    recommendations.append({
+                        "ip": item["ip"], "confirmed": True, "score": 0.0,
+                        "reasons": [
+                            f"Brute-force ({item['source']}): {item['window_seconds']} sn içinde "
+                            f"{item['attempts_in_window']} deneme",
+                        ],
+                    })
             items.append(item)
-        return {"count": len(items), "items": items}
+        return {"count": len(items), "items": items, "ban_recommendations": recommendations}
 
     def _add_alert(self, record, timestamp, alert_type, severity, message, *, ip=None):
         alert = {

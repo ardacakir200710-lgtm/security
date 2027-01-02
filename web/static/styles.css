@@ -252,7 +252,24 @@ main { min-width: 0; padding: 28px 30px 44px; }
 .metric:hover { transform: translateY(-2px); border-color: #385270; }
 .metric span { color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .11em; text-transform: uppercase; }
 .metric strong { display: block; margin-top: 7px; font-size: 25px; font-weight: 750; letter-spacing: -.03em; }
-.source-progress-label { display: block; margin-top: 5px; color: var(--cyan); font-size: 10px; }
+.source-section .metrics { margin-bottom: 18px; }
+.source-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.source-toolbar p { margin: 0; color: var(--muted); font-size: 12px; }
+.source-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.source-head span { min-width: 0; overflow-wrap: anywhere; }
+.source-remove { width: 24px; height: 24px; margin: -5px -5px 0 0; padding: 0; color: var(--muted); background: transparent; border: 0; border-radius: 6px; font-size: 17px; line-height: 1; cursor: pointer; }
+.source-remove:hover, .source-remove:focus-visible { color: var(--red); background: var(--surface-raised); }
+.source-note { display: block; margin-top: 5px; color: var(--muted); font-size: 10px; }
+.source-warning { color: var(--amber); }
+.source-tag { display: inline-block; margin-top: 7px; padding: 2px 6px; color: var(--amber); border: 1px solid currentColor; border-radius: 99px; font-size: 8px; font-weight: 800; letter-spacing: .06em; }
+.source-tag-custom { color: var(--cyan); }
+.source-form { display: grid; grid-template-columns: 1fr 1fr 2fr auto; gap: 12px; align-items: end; margin-bottom: 14px; padding: 15px; background: var(--surface); border: 1px solid var(--border); border-radius: 13px; }
+.source-form label { display: grid; gap: 6px; min-width: 0; color: var(--muted); font-size: 11px; font-weight: 700; }
+.source-form input, .source-form select { width: 100%; min-height: 38px; padding: 8px 10px; color: var(--text); background: var(--surface-soft); border: 1px solid var(--border); border-radius: 9px; }
+.source-help, .source-error { grid-column: 1 / -1; margin: 0; font-size: 12px; }
+.source-help { color: var(--muted); }
+.simulation-note { margin-bottom: 14px; padding: 10px 14px; color: var(--text); background: rgba(246, 196, 83, .1); border: 1px solid rgba(246, 196, 83, .35); border-radius: 9px; font-size: 12px; }
+@media (max-width: 1050px) { .source-form { grid-template-columns: 1fr; } }
 
 /* Ortak panel kutuları ve etiketler */
 .dashboard-grid { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(300px, .8fr); gap: 16px; }
@@ -265,7 +282,6 @@ main { min-width: 0; padding: 28px 30px 44px; }
 .panel-header h2 { margin: 0; font-size: 14px; font-weight: 750; }
 .panel-header p { margin: 3px 0 0; color: var(--muted); font-size: 10px; }
 .badge { padding: 5px 8px; color: var(--cyan); background: rgba(66, 197, 245, .1); border: 1px solid rgba(66, 197, 245, .22); border-radius: 99px; font-size: 9px; font-weight: 800; letter-spacing: .07em; }
-.live-badge { margin-left: 8px; }
 
 /* Log kaynağı kartları */
 .source-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 14px; }

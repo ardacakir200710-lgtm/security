@@ -2,26 +2,31 @@ import atexit
 import asyncio
 import hmac
 import json
+from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from config import (
     ALLOWED_HOSTS, AUDIT_FILE, AUTH_DB_FILE, AUTH_SECRET_FILE, BANS_FILE,
     FEEDBACK_FILE, INCIDENTS_FILE,
-    LOG_FILES, MODEL_FILE, MODEL_REGISTRY_FILE, STATIC_DIR, TELEMETRY_API_KEY,
-    TELEMETRY_DB_FILE, PANEL_COOKIE_SECURE,
+    JOURNALCTL_ENABLED, LIVE_LOG_FILES, LOG_MODE, LOG_SOURCES_FILE, MODEL_FILE,
+    MODEL_REGISTRY_FILE, STATIC_DIR, TELEMETRY_API_KEY, TELEMETRY_DB_FILE,
+    PANEL_COOKIE_SECURE,
 )
 from ip_utils import is_bannable_ip, normalize_ip
 
 from .auth import AuthStore, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS
 from .bans import BanStore
 from .events import EventBroker
+from .live_logs import SOURCE_TITLES, default_source
 from .incidents import INCIDENT_STATUSES, IncidentStore
 from .ops import AuditStore, FeedbackStore, ModelRegistry
 from .security import protect_panel
+from .sources import LogSourceStore, SourceError
 from .telemetry import MAX_BODY_SIZE, TelemetryError, TelemetryStore
 from .worker import WorkerAnalysisRunner, data_quality, train_feedback
 
@@ -39,15 +44,64 @@ ban_store = BanStore(BANS_FILE)
 incident_store = IncidentStore(INCIDENTS_FILE)
 audit_store = AuditStore(AUDIT_FILE)
 feedback_store = FeedbackStore(FEEDBACK_FILE)
-runner = WorkerAnalysisRunner(LOG_FILES, broker, MODEL_FILE, lambda: list(feedback_store.items))
 model_registry = ModelRegistry(MODEL_REGISTRY_FILE)
 telemetry_store = TelemetryStore(TELEMETRY_DB_FILE)
+# Yapılandırmadan gelen kaynaklar: {ad: (log türü, dosya yolu)}; journald'ın dosyası yoktur.
+builtin_sources = dict(LIVE_LOG_FILES)
+if JOURNALCTL_ENABLED:
+    builtin_sources[default_source("journal")] = ("journal", None)
+source_store = LogSourceStore(LOG_SOURCES_FILE, builtin_sources)
 atexit.register(telemetry_store.close)
 auth_store = AuthStore(AUTH_DB_FILE, AUTH_SECRET_FILE)
 app.state.auth_store = auth_store
 atexit.register(auth_store.close)
 # asyncio görevleri yalnızca zayıf referansla tutar; bitene kadar burada saklanırlar.
 background_tasks = set()
+# Yapılandırmada olmayan bir kaynak (ör. uzak ajan) son kaydından sonra bu süre listede kalır.
+EXTERNAL_SOURCE_AGE = timedelta(hours=24)
+
+
+def list_sources():
+    """İzlenen kaynakları, okunan kayıt sayılarıyla birlikte döndürür."""
+    stats = telemetry_store.source_stats()
+    items = [
+        {"id": None, "title": title, "log_type": log_type, "path": str(path) if path else None,
+         "custom": False, "simulated": LOG_MODE == "simulated"}
+        for title, (log_type, path) in builtin_sources.items()
+    ]
+    items += [
+        {"id": source["id"], "title": source["title"], "log_type": source["log_type"],
+         "path": source["path"], "custom": True, "simulated": False}
+        for source in source_store.list()
+    ]
+    known = {item["title"] for item in items}
+    oldest = (datetime.now(timezone.utc) - EXTERNAL_SOURCE_AGE).isoformat(timespec="seconds")
+    items += [
+        {"id": None, "title": title, "log_type": log_type, "path": None,
+         "custom": False, "simulated": False}
+        for log_type, title in SOURCE_TITLES.items()
+        if title not in known and (stats.get(title, {}).get("last_seen") or "") >= oldest
+    ]
+    empty = {"event_count": 0, "unmatched_count": 0, "last_seen": None}
+    return [{**item, **stats.get(item["title"], empty)} for item in items]
+
+
+def source_titles():
+    return [item["title"] for item in list_sources()]
+
+
+runner = WorkerAnalysisRunner(
+    TELEMETRY_DB_FILE, broker, MODEL_FILE,
+    feedback=lambda: list(feedback_store.items),
+    titles=source_titles,
+    findings=lambda: telemetry_store.findings()["items"],
+)
+
+
+class LogSourceInput(BaseModel):
+    title: str
+    log_type: str
+    path: str
 
 
 @app.get("/login")
@@ -126,6 +180,34 @@ def require_ip(value):
 @app.get("/api/status")
 async def status():
     return runner.status()
+
+
+@app.get("/api/sources")
+def sources():
+    items = list_sources()
+    return {"count": len(items), "log_mode": LOG_MODE, "items": items}
+
+
+@app.post("/api/sources", status_code=201)
+def create_source(source: LogSourceInput):
+    try:
+        item = source_store.create(source.title, source.log_type, source.path)
+    except SourceError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit_store.record("panel", "source_create", item["title"], {
+        "log_type": item["log_type"], "path": item["path"],
+    })
+    return {"accepted": True, "item": item}
+
+
+@app.delete("/api/sources/{source_id}")
+def delete_source(source_id: str):
+    item = source_store.remove(source_id)
+    if item is None:
+        raise HTTPException(404, "Kaynak bulunamadı")
+    telemetry_store.forget_source(item["title"])
+    audit_store.record("panel", "source_delete", item["title"], {"path": item["path"]})
+    return {"accepted": True, "item": item}
 
 
 @app.post("/api/analyze", status_code=202)
@@ -268,8 +350,8 @@ def feedback(
 def model_registry_status():
     items = list(reversed(model_registry.items))
     active_model = {
-        "id": "active-model-v7",
-        "version": "isolationforest-v7",
+        "id": "active-model-v8",
+        "version": "isolationforest-v8",
         "metrics": {
             "precision": None,
             "recall": None,
@@ -327,7 +409,7 @@ def retrain_from_feedback():
 
 @app.get("/api/model/data-quality")
 def model_data_quality():
-    return data_quality(LOG_FILES)
+    return data_quality(TELEMETRY_DB_FILE, source_titles())
 
 
 @app.get("/api/incidents")

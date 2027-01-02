@@ -9,10 +9,10 @@ from unittest import mock
 import numpy
 from sklearn.ensemble import IsolationForest
 
-from config import LOG_FILES
-from ml import LogAnomalyModel, ModelLoadError
+from ml import LogAnomalyModel, ModelLoadError, training_progress
 from ml.model import _Forest
 from parser import parse_line
+from tests.live_data import START, apache_lines, parsed, ssh_lines
 
 
 class ModelTests(unittest.TestCase):
@@ -22,15 +22,16 @@ class ModelTests(unittest.TestCase):
         cls.directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.directory.cleanup)
         cls.path = Path(cls.directory.name) / "model.npz"
-        cls.model = LogAnomalyModel(cls.path).train({"Apache": LOG_FILES["Apache"]})
+        cls.apache = {"Apache": parsed("apache", apache_lines())}
+        cls.model = LogAnomalyModel(cls.path).train(cls.apache)
 
     def predict(self, *lines):
-        return self.model.predict_batch("apache", [parse_line("apache", line) for line in lines])
+        return self.model.predict_batch("Apache", [parse_line("apache", line) for line in lines])
 
     def test_rare_event_scores_higher_than_common_one(self):
         common, rare = self.predict(
-            "[Sun Dec 04 04:51:08 2005] [notice] jk2_init() Found child 6725 in scoreboard slot 10",
-            "[Sun Dec 04 05:15:09 2005] [error] [client 222.166.160.184] Directory index forbidden by rule: /var/www/html/",
+            "[Wed Dec 30 08:51:08 2026] [notice] jk2_init() Found child 6725 in scoreboard slot 10",
+            "[Wed Dec 30 09:40:00 2026] [error] [client 222.166.160.184] Directory index forbidden by rule: /var/www/html/",
         )
         self.assertFalse(common["is_anomaly"])
         self.assertTrue(rare["is_anomaly"])
@@ -39,18 +40,28 @@ class ModelTests(unittest.TestCase):
 
     def test_private_ip_is_not_recommended(self):
         prediction, = self.predict(
-            "[Sun Dec 04 05:15:09 2005] [error] [client 10.0.0.5] Directory index forbidden by rule: /var/www/html/")
+            "[Wed Dec 30 09:40:00 2026] [error] [client 10.0.0.5] Directory index forbidden by rule: /var/www/html/")
         self.assertTrue(prediction["is_anomaly"])
         self.assertFalse(prediction["ban_recommended"])
 
     def test_busy_address_is_flagged_and_quiet_ones_are_not(self):
-        # 20 sakin adres ve bir dakikada 40 kez deneyen bir saldırgan.
-        lines = [f"Dec 10 10:{i:02}:00 h sshd[1]: Failed password for root from 1.1.1.{i} port 22 ssh2" for i in range(1, 21)]
-        lines += [f"Dec 10 11:00:{i:02} h sshd[1]: Failed password for user{i} from 8.8.8.8 port 22 ssh2" for i in range(40)]
-        path = Path(self.directory.name) / "ssh.log"
-        path.write_text("\n".join(lines), encoding="utf-8")
-        model = LogAnomalyModel().train({"SSH": ("ssh", path)}, save=False)
-        self.assertEqual(list(model.predict_addresses("ssh", [parse_line("ssh", line) for line in lines])), ["8.8.8.8"])
+        # 20 sakin adres, olağan girişler ve bir dakikada 40 kez deneyen bir saldırgan.
+        lines = [f"Dec 30 10:{i:02}:00 h sshd[1]: Failed password for root from 1.1.1.{i} port 22 ssh2" for i in range(1, 21)]
+        lines += [f"Dec 30 11:00:{i:02} h sshd[1]: Failed password for user{i} from 8.8.8.8 port 22 ssh2" for i in range(40)]
+        logs = parsed("ssh", lines + ssh_lines()[:-1])
+        model = LogAnomalyModel().train({"SSH": logs})
+        self.assertEqual(list(model.predict_addresses("SSH", logs)), ["8.8.8.8"])
+
+    def test_source_with_too_little_data_gets_no_model(self):
+        lines = ssh_lines()
+        few = parsed("ssh", lines[-400:])
+        # Kayıt sayısı yeterli ama hepsi birkaç dakikada yazılmış: olağan davranış öğrenilemez.
+        burst = [{**log, "timestamp": START + timedelta(seconds=index)}
+                 for index, log in enumerate(parsed("ssh", lines))]
+        model = LogAnomalyModel().train({"Az": few, "Kısa": burst, "Boş": [], "Yeterli": parsed("ssh", lines)})
+        self.assertEqual(list(model.source_models), ["Yeterli"])
+        self.assertEqual(training_progress([])["span_minutes"], 0)
+        self.assertEqual(training_progress(few)["rows"], 400)
 
     def test_source_without_enough_addresses(self):
         log = parse_line("ssh", "Dec 10 10:00:00 h sshd[1]: Failed password for root from 1.2.3.4 port 22 ssh2")
@@ -64,31 +75,31 @@ class ModelTests(unittest.TestCase):
             _Forest.fit(matrix).score_samples(matrix), reference.score_samples(matrix), atol=1e-12)
 
     def test_saved_model_gives_same_predictions(self):
-        log_files = {title: LOG_FILES[title] for title in ("Apache", "OpenSSH")}
+        # Kaynak adını kullanıcı belirler; "/" içeren ad kayıt biçimini bozmamalıdır.
+        logs_by_source = {**self.apache, "a/b ../ç": parsed("ssh", ssh_lines()), "Az": []}
         path = Path(self.directory.name) / "saved.npz"
-        trained = LogAnomalyModel(path).train(log_files)
-        loaded = LogAnomalyModel(path).load(log_files)
+        trained = LogAnomalyModel(path).train(logs_by_source)
+        loaded = LogAnomalyModel(path).load(logs_by_source)
         self.assertEqual(loaded.trained_rows, trained.trained_rows)
-        for log_type, log_path in log_files.values():
-            with open(log_path, encoding="utf-8", errors="replace") as handle:
-                logs = [log for log in (parse_line(log_type, line) for line in handle) if log]
-            self.assertEqual(loaded.predict_batch(log_type, logs), trained.predict_batch(log_type, logs))
-            self.assertEqual(loaded.predict_addresses(log_type, logs), trained.predict_addresses(log_type, logs))
+        self.assertEqual(list(loaded.source_models), ["Apache", "a/b ../ç"])
+        for title in loaded.source_models:
+            logs = logs_by_source[title]
+            self.assertEqual(loaded.predict_batch(title, logs), trained.predict_batch(title, logs))
+            self.assertEqual(loaded.predict_addresses(title, logs), trained.predict_addresses(title, logs))
         self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
     def test_missing_outdated_or_damaged_model_is_rejected(self):
-        apache = {"Apache": LOG_FILES["Apache"]}
         directory = Path(self.directory.name)
         damaged = directory / "damaged.npz"
         damaged.write_bytes(b"PK bozuk")
-        for path, log_files in (
-            (None, apache), (directory / "yok.npz", apache), (damaged, apache),
-            (self.path, {"Linux": LOG_FILES["Linux"]}),
+        newer = {"Apache": self.apache["Apache"] + self.apache["Apache"][-1:]}
+        for path, logs in (
+            (None, self.apache), (directory / "yok.npz", self.apache), (damaged, self.apache), (self.path, newer),
         ):
             with self.subTest(path=path), self.assertRaises(ModelLoadError):
-                LogAnomalyModel(path).load(log_files)
+                LogAnomalyModel(path).load(logs)
         with mock.patch.object(LogAnomalyModel, "MODEL_VERSION", 999), self.assertRaises(ModelLoadError):
-            LogAnomalyModel(self.path).load(apache)
+            LogAnomalyModel(self.path).load(self.apache)
 
     def test_pickled_model_file_never_runs_code(self):
         marker = Path(self.directory.name) / "calisti"
@@ -102,7 +113,7 @@ class ModelTests(unittest.TestCase):
         numpy.savez(inside, meta=numpy.array(Payload(), dtype=object))
         for path in (raw, inside):
             with self.assertRaises(ModelLoadError):
-                LogAnomalyModel(path).load({"Apache": LOG_FILES["Apache"]})
+                LogAnomalyModel(path).load(self.apache)
         self.assertFalse(marker.exists())
 
 

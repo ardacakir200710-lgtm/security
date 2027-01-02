@@ -11,7 +11,6 @@ from pathlib import Path
 # böylece program hangi klasörden çalıştırılırsa çalıştırılsın yollar doğru olur.
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
-LOG_DIR = DATA_DIR / "logs"
 MODEL_DIR = DATA_DIR / "models"
 MODEL_FILE = MODEL_DIR / "log_anomaly.npz"
 STATIC_DIR = BASE_DIR / "web" / "static"
@@ -30,17 +29,10 @@ AUTH_SECRET_FILE = Path(os.environ.get(
     "SENTINEL_AUTH_SECRET_FILE", DATA_DIR / ".auth_session_secret",
 )).expanduser()
 
-# Analiz edilecek kaynaklar: "panelde görünen ad": (log türü, dosya yolu).
-# Log türü, parser/parser.py içindeki PARSERS sözlüğünün anahtarıdır.
-LOG_FILES = {
-    "OpenSSH": ("ssh", LOG_DIR / "OpenSSH_2k.log"),
-    "Apache": ("apache", LOG_DIR / "Apache_2k.log"),
-    "Linux": ("linux", LOG_DIR / "Linux_2k.log"),
-    "HDFS": ("hdfs", LOG_DIR / "HDFS_2k.log"),
-    "Windows": ("windows", LOG_DIR / "Windows_2k.log"),
-    "Android": ("android", LOG_DIR / "Android_2k.log"),
-    "BGL": ("bgl", LOG_DIR / "BGL_2k.log"),
-}
+# Panelden eklenen log kaynakları; ajan bu dosyayı izler ve değişikliği hemen uygular.
+LOG_SOURCES_FILE = Path(os.environ.get(
+    "SENTINEL_LOG_SOURCES", DATA_DIR / "log_sources.json",
+)).expanduser()
 
 LOG_MODE = os.environ.get("SENTINEL_LOG_MODE", "simulated").strip().lower()
 if LOG_MODE not in {"simulated", "system"}:
@@ -49,6 +41,7 @@ if LOG_MODE not in {"simulated", "system"}:
 LIVE_LOG_DIR = Path(os.environ.get(
     "SENTINEL_LIVE_LOG_DIR", DATA_DIR / "live-logs",
 )).expanduser()
+# "panelde görünen ad": (log türü, dosya yolu). Log türü PARSERS sözlüğünün anahtarıdır.
 SIMULATED_LOG_FILES = {
     "OpenSSH": ("ssh", LIVE_LOG_DIR / "openssh.log"),
     "Apache": ("apache", LIVE_LOG_DIR / "apache-access.log"),
@@ -147,11 +140,6 @@ def _journalctl_enabled():
 
 
 JOURNALCTL_ENABLED = _journalctl_enabled()
-
-# Syslog satırlarında yıl yazmaz. Yılı bilinen kaynaklar burada belirtilir;
-# diğerleri için gelecekte kalmayan en yakın yıl seçilir.
-# Linux_2k.log içindeki ftpd mesajları yılın 2005 olduğunu gösteriyor.
-LOG_YEARS = {"linux": 2005}
 
 # 127.0.0.1 yalnızca bu bilgisayardan erişim demektir.
 HOST = os.environ.get("SENTINEL_HOST", "127.0.0.1")

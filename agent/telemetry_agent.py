@@ -62,11 +62,19 @@ def parse_log_file_spec(value):
     return log_type.lower(), Path(path).expanduser()
 
 
+def parse_log_source_spec(value):
+    title, separator, spec = value.partition("=")
+    if not separator or not title.strip():
+        raise argparse.ArgumentTypeError("Log kaynağı AD=TYPE=PATH biçiminde olmalı")
+    return (title.strip(), *parse_log_file_spec(spec))
+
+
 class LogTailer:
     """Poll a file from EOF and reopen it safely after rotation or truncation."""
 
-    def __init__(self, log_type, path, *, from_start=False):
+    def __init__(self, log_type, path, *, from_start=False, source=None):
         self.log_type = log_type
+        self.source = source
         self.path = Path(path)
         self.from_start = from_start
         self.handle = None
@@ -128,14 +136,54 @@ class LogTailer:
             self.offset = self.handle.tell()
             line = raw.decode("utf-8", errors="replace").strip()
             if line:
-                lines.append({
+                item = {
                     "event_type": "log_line",
                     "log_type": self.log_type,
                     "line": line[:16384],
                     "timestamp": utc_now(),
                     "utc_offset_minutes": utc_offset_minutes(),
-                })
+                }
+                if self.source:
+                    item["source"] = self.source
+                lines.append(item)
         return lines
+
+
+class ManagedSources:
+    """Panelden eklenen kaynakların listesini izler; yeniden başlatma gerekmez."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.signature = None
+        self.tailers = {}
+
+    def refresh(self):
+        try:
+            stat = self.path.stat()
+            signature = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if signature == self.signature:
+                return
+            items = json.loads(self.path.read_text(encoding="utf-8"))
+            wanted = {
+                item["id"]: (item["log_type"], item["path"], item["title"]) for item in items
+            }
+        except FileNotFoundError:
+            signature, wanted = None, {}
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            # Okunamayan liste mevcut takibi durdurmaz.
+            print(f"Log kaynakları okunamadı: {exc}", file=sys.stderr)
+            self.signature = signature
+            return
+        self.signature = signature
+        for source_id in [key for key in self.tailers if key not in wanted]:
+            self.tailers.pop(source_id).close()
+        for source_id, (log_type, path, title) in wanted.items():
+            if source_id not in self.tailers:
+                self.tailers[source_id] = LogTailer(log_type, path, source=title)
+
+    def close(self):
+        for tailer in self.tailers.values():
+            tailer.close()
 
 
 class JournalctlTailer:
@@ -397,6 +445,11 @@ def make_argument_parser():
     parser.add_argument("--agent-id")
     parser.add_argument("--log-tail", action="store_true", help="Log dosyalarını yeni satırlar için izle")
     parser.add_argument("--log-file", action="append", type=parse_log_file_spec, default=[], metavar="TYPE=PATH")
+    parser.add_argument(
+        "--log-source", action="append", type=parse_log_source_spec, default=[], metavar="AD=TYPE=PATH",
+        help="--log-file gibidir; kayıtlar panelde verilen adla gösterilir",
+    )
+    parser.add_argument("--sources-file", type=Path, help="Panelden eklenen kaynakların JSON listesi")
     parser.add_argument("--from-start", action="store_true", help="Log dosyalarını baştan oku (varsayılan: EOF)")
     parser.add_argument("--network", action="store_true", help="Yeni/değişen TCP/UDP bağlantılarını izle")
     parser.add_argument(
@@ -415,11 +468,13 @@ def run(args):
     if not args.api_key:
         raise SystemExit("API anahtarı gerekli: --api-key veya SENTINEL_TELEMETRY_API_KEY")
     journalctl_enabled = getattr(args, "journalctl", False)
-    if not args.simulate and not (args.log_tail or args.network or journalctl_enabled):
+    log_sources = getattr(args, "log_source", [])
+    sources_file = getattr(args, "sources_file", None)
+    if not args.simulate and not (args.log_tail or args.network or journalctl_enabled or sources_file):
         raise SystemExit(
-            "En az bir mod seçin: --log-tail, --journalctl, --network veya --simulate"
+            "En az bir mod seçin: --log-tail, --journalctl, --network, --sources-file veya --simulate"
         )
-    if args.log_tail and not args.log_file:
+    if args.log_tail and not (args.log_file or log_sources):
         raise SystemExit("--log-tail için en az bir --log-file TYPE=PATH gerekir")
     if args.batch_size < 1 or args.batch_size > 100:
         raise SystemExit("--batch-size 1-100 arasında olmalıdır")
@@ -441,7 +496,11 @@ def run(args):
     tailers = [
         LogTailer(log_type, path, from_start=args.from_start)
         for log_type, path in args.log_file
+    ] + [
+        LogTailer(log_type, path, from_start=args.from_start, source=title)
+        for title, log_type, path in log_sources
     ] if args.log_tail else []
+    managed = ManagedSources(sources_file) if sources_file else None
     journal_tailer = None
     if journalctl_enabled:
         try:
@@ -508,24 +567,25 @@ def run(args):
 
     try:
         while True:
-            if args.log_tail:
-                for tailer in tailers:
-                    remaining_capacity = MAX_PENDING_EVENTS - len(pending)
-                    if remaining_capacity <= 0:
-                        break
-                    try:
-                        items = tailer.poll(remaining_capacity)
-                    except OSError as exc:
-                        error = str(exc)
-                        if tailer_errors.get(tailer.path) != error:
-                            print(f'{tailer.path}: {error}', file=sys.stderr)
-                            tailer_errors[tailer.path] = error
-                        continue
-                    if tailer.path in tailer_errors:
-                        print(f"{tailer.path}: log takibi yeniden başladı.", file=sys.stderr)
-                        del tailer_errors[tailer.path]
-                    for item in items:
-                        enqueue({**metadata, **item})
+            if managed:
+                managed.refresh()
+            for tailer in [*tailers, *(managed.tailers.values() if managed else ())]:
+                remaining_capacity = MAX_PENDING_EVENTS - len(pending)
+                if remaining_capacity <= 0:
+                    break
+                try:
+                    items = tailer.poll(remaining_capacity)
+                except OSError as exc:
+                    error = str(exc)
+                    if tailer_errors.get(tailer.path) != error:
+                        print(f'{tailer.path}: {error}', file=sys.stderr)
+                        tailer_errors[tailer.path] = error
+                    continue
+                if tailer.path in tailer_errors:
+                    print(f"{tailer.path}: log takibi yeniden başladı.", file=sys.stderr)
+                    del tailer_errors[tailer.path]
+                for item in items:
+                    enqueue({**metadata, **item})
 
             if journal_tailer:
                 try:
@@ -573,6 +633,8 @@ def run(args):
     finally:
         for tailer in tailers:
             tailer.close()
+        if managed:
+            managed.close()
         if journal_tailer:
             journal_tailer.close()
 

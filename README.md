@@ -18,14 +18,15 @@ python main.py
 ```
 
 İlk komutla en az 12 karakterli parolaya sahip panel kullanıcısı oluşturun.
-Panel: http://127.0.0.1:8080. ML modeli ilk analizde eğitilip
-`data/models/log_anomaly.npz` dosyasına kaydedilir; loglar değişmedikçe sonraki
-analizler bu modeli kullanır. Dosya yalnızca sayı ve metin dizileri içerir;
+Panel: http://127.0.0.1:8080. ML modeli biriken canlı loglarla eğitilip
+`data/models/log_anomaly.npz` dosyasına kaydedilir; yeni kayıt geldikçe sonraki
+analiz modeli yeniler. Dosya yalnızca sayı ve metin dizileri içerir;
 pickle/joblib güvenlik nedeniyle kullanılmaz.
 
 ## Özellikler
 
-- Android BGL OPENSSH WINDOWS LINUX APACHE HDFS 7 log kaynakları
+- OpenSSH, Apache/Nginx, Linux, auth.log, journald, HDFS, Windows, Android ve BGL canlı log takibi
+- Panelden log kaynağı ekleme ve kaldırma
 - MITRE ATT&CK teknik eşleme ve saldırı tipi görüntüleme
 - Risk puanı: olay şiddeti, tekrar sayısı, kaynağın güvenilirliği ve IP geçmişi
 - Log risk etiketleri uygulamaya özgüdür (CVSS güvenlik açıklarını puanlar): 0-29 düşük, 30-59 orta, 60-79 yüksek, 80-100 kritik
@@ -60,13 +61,16 @@ pickle/joblib güvenlik nedeniyle kullanılmaz.
 - **Testler:** `pip install -r requirements-dev.txt`, ardından `python -m unittest`.
   Canlı log entegrasyon testleri gerçek servis veya ağ kullanmadan
   `agent.log_simulator` tarafından üretilen biçimleri kullanır.
-- **Modeli yeniden eğitme:** `python -m ml` modeli eğitip kaydeder, sonraki analizler onu
-  kullanır. Loglar değişirse model zaten kendiliğinden yeniden eğitilir.
+- **Modeli yeniden eğitme:** `python -m ml` modeli `data/telemetry.sqlite3` içindeki
+  canlı loglarla eğitir. Yeni kayıt geldiyse analiz modeli zaten yeniden eğitir.
+  Her kaynak için en yeni 5000 kayıt kullanılır. Bir kaynakta en az 500 kayıt ve 1
+  saatlik veri birikene kadar model kurulmaz ve ML önerisi üretilmez; kural tabanlı
+  tespit bu sürede de çalışır.
   `POST /api/analyze?retrain=true` kayıtlı modeli yok sayıp yeniden eğitir.
 - **Bellek:** ML işleri `web/worker.py` ile ayrı ve kısa ömürlü bir süreçte çalışır.
   scikit-learn/scipy sunucuya yüklenmez, iş bitince belleğin tamamı geri verilir.
 - **Geri bildirim:** Bulgu detayındaki "Beklenen" / "Beklenmeyen" düğmeleri veya
-  `POST /api/feedback`. Bir serviste iki etiketten de örnek varsa sonraki statik analiz bu
+  `POST /api/feedback`. Bir serviste iki etiketten de örnek varsa sonraki ML analizi bu
   kayıtlarla model eğitir ve benzer bulguların yanında görüşünü gösterir. "Beklenen"
   satırlara benzeyen nadir satırlar tek başına ban önerisi üretmez. Kural bulguları
   gizlenmez, puanları değişmez.
@@ -80,8 +84,13 @@ pickle/joblib güvenlik nedeniyle kullanılmaz.
 - **Incident yönetimi:** `GET /api/incidents`, `POST /api/incidents`,
   `PATCH /api/incidents/{id}`
 - **Audit kayıtları:** `GET /api/audit`
-- **Yeni log kaynağı:** `config.py` içindeki `LOG_FILES` listesine ekleyin. Satırlarında
-  yıl yazmayan ve yılı bilinen loglar için `LOG_YEARS` değerini de girin.
+- **Yeni log kaynağı:** Genel Bakış'taki "Log Kaynağı Ekle" düğmesini kullanın. Dosya
+  Sentinel'in çalıştığı bilgisayarda olmalı ve desteklenen türlerden birine uymalıdır.
+  Ajan değişikliği yeniden başlatmadan uygular ve yalnızca eklendikten sonra yazılan
+  satırları okur. Kaynaklar `data/log_sources.json` dosyasında saklanır, ekleme ve
+  silme audit log'a yazılır. `data/` altındaki dosyalar kaynak olarak eklenemez.
+  API: `GET /api/sources`, `POST /api/sources` (`title`, `log_type`, `path`),
+  `DELETE /api/sources/{id}`. Kaynağı silmek geçmiş olay ve bulguları silmez.
 
 ## Ban önerileri nasıl oluşur?
 
@@ -90,11 +99,12 @@ pickle/joblib güvenlik nedeniyle kullanılmaz.
 3. **ML, nadir satır:** Logda çok seyrek görülen, aynı zamanda şüpheli bir olay üreten IP.
 
 Öneriler panelde **IP Ban Yönetimi** sayfasında nedenleriyle listelenir.
+Kural önerileri canlı bulgularla anında, ML önerileri ML analizi çalışınca oluşur.
 Kural bulguları listede önce gelir. İç ağ adresleri ve alan adları önerilmez.
 
 ## Ek saldırı kuralları ve telemetri
 
-Statik analiz `LOG_FILES` içindeki dosyalardan ayrı çalışır. Canlı Telemetri sekmesi
+Canlı Telemetri sekmesi
 ajanın takip ettiği eklenen satırları ve endpoint bağlantı metadatasını gösterir.
 Geliştirme/test varsayılanında `python main.py`, sentetik sunucu log üreticisini ve
 ajanı otomatik başlatır. Üretici gerçek protokollere benzeyen zararsız loglar yazar;
@@ -106,8 +116,7 @@ Ek saldırı kuralları:
 {"timestamp":"2026-12-30T12:00:00Z","service":"linux","event":"network_egress","host":"server-1","bytes_sent":1048576}
 ```
 
-En az `timestamp` (ISO 8601) ve `event` gerekir. JSON kaydı için `LOG_FILES`
-girdisindeki parser türü `linux` veya `apache` gibi mevcut bir tür olabilir; JSON
+En az `timestamp` (ISO 8601) ve `event` gerekir. JSON kaydı için eklenen kaynağın log türü `linux` veya `apache` gibi mevcut bir tür olabilir; JSON
 içindeki `service` gerçek kaynağı tanımlar. Kural uyarıları `security_report` ve
 `attack_types` içinde görünür.
 
@@ -183,8 +192,8 @@ yüküne göre kalibre edin. Örnek normalleştirilmiş kayıtlar:
   `198.51.100.8 - - [30/Dec/2026:12:00:00 +0000] "GET / HTTP/1.1" 200 512 "-" "client"`.
 - **Ek log kaynakları:** `SENTINEL_SSH_LOG`, `SENTINEL_LINUX_LOG`,
   `SENTINEL_HDFS_LOG`, `SENTINEL_WINDOWS_LOG`, `SENTINEL_ANDROID_LOG` ve
-  `SENTINEL_BGL_LOG` ile ilgili gerçek dosya yolları verilebilir. `LOG_FILES`
-  statik analiz için ayrı kalır.
+  `SENTINEL_BGL_LOG` ile ilgili gerçek dosya yolları verilebilir veya kaynak
+  panelden eklenebilir.
 - **ModSecurity/WAF audit log:** WAF'ın isteği neden engellediğini ve kural
   kimliğini kaydeder; yalnızca access log ile görünmeyen exploit denemelerinin
   incelenmesine yardım eder. Önce staging/audit modunda yapılandırın ve logu
@@ -212,7 +221,7 @@ yüküne göre kalibre edin. Örnek normalleştirilmiş kayıtlar:
   Yedekleme gibi olağan büyük aktarımlar için host/servis bazlı eşikler belirleyin.
 
 Güvenli deneme akışı: izole test makinesinde log kaynağını etkinleştirin, meşru
-test olayları üretin, dosyayı `LOG_FILES`'a ekleyin, analizi çalıştırın ve
+test olayları üretin, dosyayı panelden log kaynağı olarak ekleyin ve
 sonuçları kaynak logla karşılaştırıp eşikleri normal trafik altında ayarlayın.
 Sentinel otomatik ban veya güvenlik duvarı değişikliği yapmaz.
 
@@ -251,17 +260,18 @@ BGL biçimlerinin yanında `auth.log` ve journald biçiminde satırları
 `data/live-logs/` altına ekler; ajan bu dosyaları dosya sonundan izler ve ağ
 bağlantı metadatasını örnekler. Canlı Telemetri sayfası sistem loglarını,
 endpoint ağ olaylarını ve bunlardan üretilen uyarıları ayrı akışlarda gösterir.
-Genel Bakış sayfası son sekiz canlı log kaydını, parser analizini ve varsa kural
+Genel Bakış sayfası kaynak başına okunan kayıt sayısını, son sekiz canlı log kaydını, parser analizini ve varsa kural
 uyarılarını gösterir; veriler dört saniyede bir yenilenir. Aynı sayfadaki
-Şüpheli Davranışlar tablosu statik analiz sonuçlarıyla canlı log bulgularını
-birleştirir; canlı bulgular SSE ile anında eklenir ve `CANLI` etiketi taşır
+Şüpheli Davranışlar tablosu canlı log bulgularını gösterir; yeni bulgular SSE ile
+anında eklenir
 (`GET /api/telemetry/findings`). Canlı olaylar, uyarılar ve bulgu özetleri
 `data/telemetry.sqlite3` dosyasına kaydedilir; sunucu yeniden başladığında da
 API'de görünür. SQLite yolu `SENTINEL_TELEMETRY_DB` ile değiştirilebilir. Canlı
 kural motorunun kısa dönem korelasyon pencereleri ise yeniden başlatmada sıfırlanır.
 İstekler API'nin kayıt ve gövde boyutu sınırlarına göre otomatik bölünür; geçici
 HTTP hatalarında yeniden gönderim aynı olay kimliklerini kullanır.
-Bu klasör Git'e eklenmez.
+`data/live-logs/` klasörü Git'e eklenmez. Ajanı elle başlatıyorsanız panelden eklenen
+kaynakların izlenmesi için `--sources-file data/log_sources.json` verin.
 `Ctrl+C` ile backend kapanınca ajan da durur. Ajanı kapatmak isterseniz
 `SENTINEL_AUTO_START_AGENT=0` ayarlayın.
 
@@ -325,7 +335,8 @@ python3 -m agent.telemetry_agent \
   --network --network-interval 5
 ```
 
-`--log-file` tekrarlanabilir; Apache access logu da eklemek için
+`--log-file` tekrarlanabilir; kaydı panelde belirli bir adla göstermek için
+`--log-source "AD=TÜR=YOL"` kullanın; Apache access logu da eklemek için
 `--log-file apache=/GERCEK/APACHE/ACCESS.LOG` verin. Elle başlatmada varsayılan
 dosyanın sonundan yeni satırları izlemektir; mevcut dosyayı baştan göndermek
 için `--from-start` ekleyin. Kurallar satırda yazan zamanı kullanır, okunma anını değil;

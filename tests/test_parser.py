@@ -72,9 +72,6 @@ class TimestampTests(unittest.TestCase):
     def test_leap_day_uses_last_leap_year(self):
         self.assertEqual(_parse_syslog_timestamp("Feb 29 10:00:00", now=datetime(2026, 12, 30)).year, 2024)
 
-    def test_configured_year(self):
-        self.assertEqual(parse_line("linux", LINUX + "kernel: x")["timestamp"], datetime(2005, 6, 14, 15, 16, 1))
-
     def test_invalid_dates_are_unmatched(self):
         for log_type, line in (
             ("ssh", "Feb 31 10:00:00 host sshd[1]: x"),
@@ -132,7 +129,7 @@ class LinuxTests(unittest.TestCase):
         log = parse_line("linux", LINUX + "sudo: bob : TTY=pts/0 ; USER=root ; COMMAND=/bin/sh")
         self.assertEqual((log["event"], log["username"]), ("sudo_command", "bob"))
 
-    def test_auth_log_uses_current_year_instead_of_sample_log_year(self):
+    def test_auth_log_uses_current_year(self):
         log = parse_line(
             "auth",
             "Dec 31 14:00:00 host sshd[100]: "
@@ -141,13 +138,12 @@ class LinuxTests(unittest.TestCase):
         self.assertEqual((log["service"], log["event"], log["ip"]), (
             "linux", "authentication_success", "192.0.2.10",
         ))
-        # Yıl, bugünün tarihine göre bu yıl ya da geçen yıldır; örnek logun yılı (2005) değildir.
+        # Yıl, bugünün tarihine göre bu yıl ya da geçen yıldır.
         self.assertIn(log["timestamp"].year, (datetime.now().year - 1, datetime.now().year))
 
-    def test_live_linux_line_does_not_use_sample_log_year(self):
-        line = LINUX + "sudo: bob : TTY=pts/0 ; USER=root ; COMMAND=/bin/sh"
-        self.assertEqual(parse_line("linux", line)["timestamp"].year, 2005)
-        self.assertGreaterEqual(parse_line("linux", line, live=True)["timestamp"].year, datetime.now().year - 1)
+    def test_linux_line_uses_current_year(self):
+        log = parse_line("linux", LINUX + "kernel: x")
+        self.assertGreaterEqual(log["timestamp"].year, datetime.now().year - 1)
 
     def test_journalctl_short_iso_authentication_failure(self):
         log = parse_line(
