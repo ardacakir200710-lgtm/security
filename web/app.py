@@ -1,3 +1,4 @@
+import atexit
 import asyncio
 import hmac
 import json
@@ -10,6 +11,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from config import (
     ALLOWED_HOSTS, AUDIT_FILE, BANS_FILE, FEEDBACK_FILE, INCIDENTS_FILE,
     LOG_FILES, MODEL_FILE, MODEL_REGISTRY_FILE, STATIC_DIR, TELEMETRY_API_KEY,
+    TELEMETRY_DB_FILE,
 )
 from ip_utils import is_bannable_ip, normalize_ip
 
@@ -37,7 +39,8 @@ audit_store = AuditStore(AUDIT_FILE)
 feedback_store = FeedbackStore(FEEDBACK_FILE)
 runner = WorkerAnalysisRunner(LOG_FILES, broker, MODEL_FILE, lambda: list(feedback_store.items))
 model_registry = ModelRegistry(MODEL_REGISTRY_FILE)
-telemetry_store = TelemetryStore()
+telemetry_store = TelemetryStore(TELEMETRY_DB_FILE)
+atexit.register(telemetry_store.close)
 # asyncio görevleri yalnızca zayıf referansla tutar; bitene kadar burada saklanırlar.
 background_tasks = set()
 

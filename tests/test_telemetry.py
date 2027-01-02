@@ -1,5 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import tempfile
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -21,6 +23,7 @@ class TelemetryApiTests(unittest.TestCase):
         self.key_patcher = mock.patch.object(web_app, "TELEMETRY_API_KEY", "test-key")
         self.store_patcher.start()
         self.key_patcher.start()
+        self.addCleanup(self.store.close)
         self.addCleanup(self.store_patcher.stop)
         self.addCleanup(self.key_patcher.stop)
         self.client = TestClient(web_app.app, base_url="http://127.0.0.1")
@@ -153,9 +156,12 @@ class TelemetryApiTests(unittest.TestCase):
     def test_line_time_is_converted_with_agent_offset(self):
         def times(log_type, line, **extra):
             store = TelemetryStore()
-            store.ingest_batch([{**record, **extra} for record in self._log_batch(log_type, [line])])
-            entry, = store.events()["items"]
-            return entry["timestamp"], entry["received_at"]
+            try:
+                store.ingest_batch([{**record, **extra} for record in self._log_batch(log_type, [line])])
+                entry, = store.events()["items"]
+                return entry["timestamp"], entry["received_at"]
+            finally:
+                store.close()
 
         windows = "2026-12-30 12:00:00, Info  CBS  Service started"
         access = '192.0.2.1 - - [30/Dec/2026:12:00:00 +0300] "GET / HTTP/1.1" 200 1 "-" "x"'
@@ -440,6 +446,39 @@ class TelemetryApiTests(unittest.TestCase):
         ).json()["items"]
         self.assertEqual({item["event_type"] for item in network_events}, {"network"})
         self.assertEqual({item["event_type"] for item in log_events}, {"log_line"})
+
+    def test_telemetry_events_findings_and_deduplication_survive_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "telemetry.sqlite3"
+            timestamp = datetime.now(timezone.utc).isoformat()
+            line_time = datetime.now().strftime("%b %d %H:%M:%S")
+            records = [{
+                "event_type": "log_line",
+                "event_id": f"persistent-{index}",
+                "agent_id": "agent-a",
+                "hostname": "test-host",
+                "os": "Linux",
+                "timestamp": timestamp,
+                "log_type": "ssh",
+                "line": (
+                    f"{line_time} host sshd[1]: Failed password for demo "
+                    "from 203.0.113.10 port 22 ssh2"
+                ),
+            } for index in range(5)]
+            store = TelemetryStore(db_path)
+            self.assertEqual(store.ingest_batch(records)["accepted"], 5)
+            store.close()
+
+            restored = TelemetryStore(db_path)
+            self.addCleanup(restored.close)
+            self.assertEqual(restored.summary()["total_events"], 5)
+            self.assertEqual(restored.summary()["telemetry_alerts"], 1)
+            self.assertEqual(restored.events()["count"], 5)
+            self.assertEqual(restored.findings()["count"], 1)
+            self.assertEqual(
+                restored.ingest_batch(records),
+                {"accepted": 0, "duplicates": 5, "alerts": 0},
+            )
 
     def test_agent_simulate_cli_sends_generated_records(self):
         args = make_argument_parser().parse_args(["--api-key", "test-key", "--simulate", "--once"])

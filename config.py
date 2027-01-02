@@ -20,6 +20,9 @@ INCIDENTS_FILE = DATA_DIR / "incidents.json"
 AUDIT_FILE = DATA_DIR / "audit.json"
 FEEDBACK_FILE = DATA_DIR / "feedback.json"
 MODEL_REGISTRY_FILE = DATA_DIR / "model_registry.json"
+TELEMETRY_DB_FILE = Path(os.environ.get(
+    "SENTINEL_TELEMETRY_DB", DATA_DIR / "telemetry.sqlite3",
+)).expanduser()
 
 # Analiz edilecek kaynaklar: "panelde görünen ad": (log türü, dosya yolu).
 # Log türü, parser/parser.py içindeki PARSERS sözlüğünün anahtarıdır.

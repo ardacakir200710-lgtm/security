@@ -1,6 +1,8 @@
 """Bounded, thread-safe storage and rule evaluation for endpoint telemetry."""
 
 import json
+import os
+import sqlite3
 import threading
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
@@ -189,7 +191,7 @@ def _normalize_record(record: Any) -> dict:
 
 
 class TelemetryStore:
-    def __init__(self):
+    def __init__(self, db_path=None):
         self._lock = threading.RLock()
         self._events = deque(maxlen=MAX_EVENT_RECORDS)
         self._alerts = deque(maxlen=MAX_ALERT_RECORDS)
@@ -202,9 +204,141 @@ class TelemetryStore:
         # (ajan, log türü, adres, olay) -> canlı şüpheli davranış özeti.
         self._findings = OrderedDict()
         self._findings_version = 0
+        self._changed_findings = OrderedDict()
+        self._agent_sequence = 0
+        self._finding_sequence = 0
         self._total_events = 0
         self._total_alerts = 0
         self._last_updated = None
+        if db_path is None:
+            self._db_path = None
+            self._db = sqlite3.connect(":memory:", check_same_thread=False)
+        else:
+            self._db_path = os.fspath(db_path)
+            parent = os.path.dirname(os.path.abspath(self._db_path))
+            os.makedirs(parent, exist_ok=True)
+            self._db = sqlite3.connect(self._db_path, check_same_thread=False)
+            if os.name == "posix":
+                os.chmod(self._db_path, 0o600)
+        self._db.execute("PRAGMA busy_timeout = 5000")
+        self._initialize_database()
+        self._load_persisted_state()
+
+    def _initialize_database(self):
+        with self._db:
+            self._db.executescript("""
+                CREATE TABLE IF NOT EXISTS telemetry_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id TEXT NOT NULL,
+                    event_id TEXT,
+                    event_weight INTEGER NOT NULL,
+                    event_json TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS telemetry_event_ids
+                    ON telemetry_events(agent_id, event_id)
+                    WHERE event_id IS NOT NULL;
+                CREATE TABLE IF NOT EXISTS telemetry_alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alert_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS telemetry_agents (
+                    agent_id TEXT PRIMARY KEY,
+                    agent_json TEXT NOT NULL,
+                    updated_order INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS telemetry_findings (
+                    finding_key TEXT PRIMARY KEY,
+                    finding_json TEXT NOT NULL,
+                    updated_order INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS telemetry_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+            """)
+
+    def _load_persisted_state(self):
+        with self._lock:
+            self._total_events = self._db.execute(
+                "SELECT COALESCE(SUM(event_weight), 0) FROM telemetry_events",
+            ).fetchone()[0]
+            rows = self._db.execute(
+                "SELECT event_json FROM telemetry_events ORDER BY id DESC LIMIT ?",
+                (MAX_EVENT_RECORDS,),
+            ).fetchall()
+            self._events.extend(json.loads(row[0]) for row in reversed(rows))
+
+            self._total_alerts = self._db.execute(
+                "SELECT COUNT(*) FROM telemetry_alerts",
+            ).fetchone()[0]
+            rows = self._db.execute(
+                "SELECT alert_json FROM telemetry_alerts ORDER BY id DESC LIMIT ?",
+                (MAX_ALERT_RECORDS,),
+            ).fetchall()
+            self._alerts.extend(json.loads(row[0]) for row in reversed(rows))
+
+            rows = self._db.execute(
+                "SELECT agent_id, agent_json, updated_order FROM telemetry_agents "
+                "ORDER BY updated_order DESC LIMIT ?",
+                (MAX_AGENTS,),
+            ).fetchall()
+            for agent_id, agent_json, order in reversed(rows):
+                self._agents[agent_id] = json.loads(agent_json)
+                self._agent_sequence = max(self._agent_sequence, order)
+
+            rows = self._db.execute(
+                "SELECT finding_key, finding_json, updated_order FROM telemetry_findings "
+                "ORDER BY updated_order ASC",
+            ).fetchall()
+            for key, finding_json, order in rows:
+                self._findings[tuple(json.loads(key))] = json.loads(finding_json)
+                self._finding_sequence = max(self._finding_sequence, order)
+
+            rows = self._db.execute(
+                "SELECT agent_id, event_id FROM telemetry_events "
+                "WHERE event_id IS NOT NULL ORDER BY id DESC LIMIT ?",
+                (MAX_SEEN_EVENT_IDS,),
+            ).fetchall()
+            for event_key in reversed(rows):
+                self._event_ids[tuple(event_key)] = None
+            metadata = self._db.execute(
+                "SELECT value FROM telemetry_metadata WHERE key = 'last_updated'",
+            ).fetchone()
+            self._last_updated = metadata[0] if metadata else None
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+    def _persist_agent(self, agent_id, agent):
+        self._db.execute(
+            "INSERT INTO telemetry_agents(agent_id, agent_json, updated_order) "
+            "VALUES (?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET "
+            "agent_json = excluded.agent_json, updated_order = excluded.updated_order",
+            (agent_id, json.dumps(agent, ensure_ascii=False), self._agent_sequence),
+        )
+
+    def _persist_last_updated(self):
+        self._db.execute(
+            "INSERT INTO telemetry_metadata(key, value) VALUES ('last_updated', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (self._last_updated,),
+        )
+
+    def _persist_changed_findings(self):
+        for key in self._changed_findings:
+            self._finding_sequence += 1
+            self._db.execute(
+                "INSERT INTO telemetry_findings(finding_key, finding_json, updated_order) "
+                "VALUES (?, ?, ?) ON CONFLICT(finding_key) DO UPDATE SET "
+                "finding_json = excluded.finding_json, updated_order = excluded.updated_order",
+                (
+                    json.dumps(key, ensure_ascii=False),
+                    json.dumps(self._findings[key], ensure_ascii=False),
+                    self._finding_sequence,
+                ),
+            )
+        self._changed_findings.clear()
 
     def ingest_batch(self, body: Any) -> dict:
         try:
@@ -221,19 +355,25 @@ class TelemetryStore:
         alert_count = 0
         accepted = 0
         with self._lock:
-            for record in normalized:
-                event_id = record.get("event_id")
-                event_key = (record["agent_id"], event_id)
-                if event_id and record["event_type"] != "heartbeat":
-                    if event_key in self._event_ids:
-                        self._event_ids.move_to_end(event_key)
-                        continue
-                alert_count += self._ingest_one(record)
-                accepted += 1
-                if event_id and record["event_type"] != "heartbeat":
-                    if len(self._event_ids) >= MAX_SEEN_EVENT_IDS:
-                        self._event_ids.popitem(last=False)
-                    self._event_ids[event_key] = None
+            with self._db:
+                for record in normalized:
+                    event_id = record.get("event_id")
+                    event_key = (record["agent_id"], event_id)
+                    if event_id and record["event_type"] != "heartbeat":
+                        if event_key in self._event_ids:
+                            self._event_ids.move_to_end(event_key)
+                            continue
+                        if self._db.execute(
+                            "SELECT 1 FROM telemetry_events WHERE agent_id = ? AND event_id = ?",
+                            event_key,
+                        ).fetchone():
+                            continue
+                    alert_count += self._ingest_one(record)
+                    accepted += 1
+                    if event_id and record["event_type"] != "heartbeat":
+                        if len(self._event_ids) >= MAX_SEEN_EVENT_IDS:
+                            self._event_ids.popitem(last=False)
+                        self._event_ids[event_key] = None
         return {
             "accepted": accepted,
             "duplicates": len(normalized) - accepted,
@@ -260,6 +400,7 @@ class TelemetryStore:
             "last_seen": now.isoformat(timespec="seconds"),
         })
         self._agents.move_to_end(agent_id)
+        self._agent_sequence += 1
         detector = self._detectors.get(agent_id)
         if detector is None:
             detector = Detector(state_limit=1024)
@@ -272,6 +413,8 @@ class TelemetryStore:
         agent, detector = self._touch_agent(record, now)
         self._last_updated = now.isoformat(timespec="seconds")
         if record["event_type"] == "heartbeat":
+            self._persist_agent(record["agent_id"], agent)
+            self._persist_last_updated()
             return 0
 
         # Ağ olaylarında zaman, ajanın bağlantıyı gördüğü andır; log satırlarında satırda yazandır.
@@ -309,6 +452,7 @@ class TelemetryStore:
             }
             detector.analyze(parsed)
             self._update_findings(record, parsed, detector, event_time)
+            self._persist_changed_findings()
             event_name = parsed.get("event") or "log_line"
             severity = LEVEL_SEVERITY.get(parsed.get("level"), "low")
             if is_suspicious(event_name) and event_name not in {
@@ -371,6 +515,16 @@ class TelemetryStore:
         event_weight = record["parsed"].get("repeat", 1) if record["event_type"] == "log_line" else 1
         self._total_events += event_weight
         agent["event_count"] += event_weight
+        self._db.execute(
+            "INSERT INTO telemetry_events(agent_id, event_id, event_weight, event_json) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                record["agent_id"], record.get("event_id"), event_weight,
+                json.dumps(entry, ensure_ascii=False),
+            ),
+        )
+        self._persist_agent(record["agent_id"], agent)
+        self._persist_last_updated()
         return len(entry["alerts"])
 
     def _update_findings(self, record, parsed, detector, event_time):
@@ -393,6 +547,9 @@ class TelemetryStore:
                     finding["base_severity"] = alarm["severity"]
                     finding["attempts_in_window"] = alarm["attempts"]
                     finding["window_seconds"] = int(detector.window.total_seconds())
+            self._changed_findings[(
+                record["agent_id"], record["log_type"], address, event_type,
+            )] = None
         for alert in detector.triggered_rules:
             finding = self._touch_finding(
                 record, alert["type"], parsed, alert["ip"] or alert["remote_host"],
@@ -402,13 +559,22 @@ class TelemetryStore:
             # Kural uyarılarının önemi ve puanı kuralın kendisinde tanımlıdır.
             finding["severity"] = alert["severity"]
             finding["risk_score"] = alert["risk_score"]
+            self._changed_findings[(
+                record["agent_id"], record["log_type"],
+                alert["ip"] or alert["remote_host"], alert["type"],
+            )] = None
 
     def _touch_finding(self, record, event_type, parsed, address, event_time, message, **extra):
         key = (record["agent_id"], record["log_type"], address, event_type)
         finding = self._findings.get(key)
         if finding is None:
             if len(self._findings) >= MAX_FINDINGS:
-                self._findings.popitem(last=False)
+                evicted_key, _ = self._findings.popitem(last=False)
+                self._changed_findings.pop(evicted_key, None)
+                self._db.execute(
+                    "DELETE FROM telemetry_findings WHERE finding_key = ?",
+                    (json.dumps(evicted_key, ensure_ascii=False),),
+                )
             finding = self._findings[key] = {
                 "type": event_type,
                 "mitre": mitre_for_event(event_type),
@@ -428,6 +594,7 @@ class TelemetryStore:
         })
         self._findings.move_to_end(key)
         self._findings_version += 1
+        self._changed_findings[key] = None
         return finding
 
     @property
@@ -468,6 +635,10 @@ class TelemetryStore:
         }
         self._alerts.append(alert)
         self._total_alerts += 1
+        self._db.execute(
+            "INSERT INTO telemetry_alerts(alert_json) VALUES (?)",
+            (json.dumps(alert, ensure_ascii=False),),
+        )
         return alert
 
     def _network_rules(self, record, entry, timestamp):

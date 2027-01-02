@@ -242,8 +242,10 @@ Genel Bakış sayfası son sekiz canlı log kaydını, parser analizini ve varsa
 uyarılarını gösterir; veriler dört saniyede bir yenilenir. Aynı sayfadaki
 Şüpheli Davranışlar tablosu statik analiz sonuçlarıyla canlı log bulgularını
 birleştirir; canlı bulgular SSE ile anında eklenir ve `CANLI` etiketi taşır
-(`GET /api/telemetry/findings`). Canlı bulgular bellekte tutulur, sunucu yeniden
-başlayınca sıfırlanır.
+(`GET /api/telemetry/findings`). Canlı olaylar, uyarılar ve bulgu özetleri
+`data/telemetry.sqlite3` dosyasına kaydedilir; sunucu yeniden başladığında da
+API'de görünür. SQLite yolu `SENTINEL_TELEMETRY_DB` ile değiştirilebilir. Canlı
+kural motorunun kısa dönem korelasyon pencereleri ise yeniden başlatmada sıfırlanır.
 İstekler API'nin kayıt ve gövde boyutu sınırlarına göre otomatik bölünür; geçici
 HTTP hatalarında yeniden gönderim aynı olay kimliklerini kullanır.
 Bu klasör Git'e eklenmez.
