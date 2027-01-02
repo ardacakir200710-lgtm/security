@@ -13,6 +13,7 @@ from agent.telemetry_agent import (
     make_argument_parser,
     run as run_agent,
 )
+from web.auth import AuthStore
 from web.telemetry import TelemetryStore
 
 
@@ -26,7 +27,28 @@ class TelemetryApiTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.addCleanup(self.store_patcher.stop)
         self.addCleanup(self.key_patcher.stop)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        auth_store = AuthStore(
+            Path(directory.name) / "auth.sqlite3",
+            Path(directory.name) / ".auth-secret",
+        )
+        auth_store.add_user("operator", "test-password-long-enough")
+        self.addCleanup(auth_store.close)
+        self.auth_store_patcher = mock.patch.object(web_app, "auth_store", auth_store)
+        self.auth_store_patcher.start()
+        self.addCleanup(self.auth_store_patcher.stop)
+        self.auth_state_patcher = mock.patch.object(
+            web_app.app.state, "auth_store", auth_store,
+        )
+        self.auth_state_patcher.start()
+        self.addCleanup(self.auth_state_patcher.stop)
         self.client = TestClient(web_app.app, base_url="http://127.0.0.1")
+        response = self.client.post(
+            "/api/auth/login",
+            json={"username": "operator", "password": "test-password-long-enough"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
         self.headers = {"X-API-Key": "test-key"}
 
     def test_authentication_and_bad_payloads(self):
@@ -87,6 +109,22 @@ class TelemetryApiTests(unittest.TestCase):
                 headers=self.headers,
             )
         self.assertEqual(response.status_code, 503)
+
+    def test_ingest_api_key_works_without_a_panel_session(self):
+        self.client.cookies.clear()
+        response = self.client.post(
+            "/api/telemetry/ingest",
+            json={
+                "event_type": "heartbeat",
+                "agent_id": "agent-a",
+                "hostname": "test-host",
+                "os": "Linux",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            },
+            headers=self.headers,
+        )
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(self.client.get("/api/telemetry/summary").status_code, 401)
 
     def test_log_lines_use_existing_parser_and_brute_force_rules(self):
         now = datetime.now(timezone.utc).replace(microsecond=0)

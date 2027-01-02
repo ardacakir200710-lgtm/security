@@ -18,6 +18,7 @@ import web.app as web_app
 from config import LOG_FILES
 from parser import parse_line
 from web.analysis import AnalysisRunner, build_security_report
+from web.auth import AuthStore
 from web.bans import BanStore
 from web.events import EventBroker
 from web.incidents import IncidentStore
@@ -38,6 +39,18 @@ class TemporaryDirectoryTest(unittest.TestCase):
 class ApiTests(TemporaryDirectoryTest):
     def setUp(self):
         super().setUp()
+        auth_store = AuthStore(
+            self.directory / "auth.sqlite3",
+            self.directory / ".auth-secret",
+        )
+        auth_store.add_user("operator", "test-password-long-enough")
+        self.addCleanup(auth_store.close)
+        auth_store_patcher = mock.patch.object(web_app, "auth_store", auth_store)
+        auth_store_patcher.start()
+        self.addCleanup(auth_store_patcher.stop)
+        auth_state_patcher = mock.patch.object(web_app.app.state, "auth_store", auth_store)
+        auth_state_patcher.start()
+        self.addCleanup(auth_state_patcher.stop)
         # Testler gerçek data/bans.json yerine geçici bir ban listesi kullanır.
         patcher = mock.patch.object(web_app, "ban_store", BanStore(self.directory / "bans.json"))
         patcher.start()
@@ -55,6 +68,11 @@ class ApiTests(TemporaryDirectoryTest):
             store_patcher.start()
             self.addCleanup(store_patcher.stop)
         self.client = TestClient(web_app.app, base_url="http://127.0.0.1")
+        response = self.client.post(
+            "/api/auth/login",
+            json={"username": "operator", "password": "test-password-long-enough"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
 
     def test_ban_lifecycle(self):
         self.assertEqual(self.client.post("/api/bans/1.2.3.4").status_code, 200)
@@ -88,11 +106,35 @@ class ApiTests(TemporaryDirectoryTest):
     def test_unknown_host_is_rejected(self):
         self.assertEqual(self.client.get("/api/status", headers={"Host": "evil.example"}).status_code, 400)
 
-    def test_optional_password(self):
-        with mock.patch.object(config, "PANEL_PASSWORD", "gizli-ş"):
-            self.assertEqual(self.client.get("/").status_code, 401)
-            self.assertEqual(self.client.get("/", auth=("a", "yanlış")).status_code, 401)
-            self.assertEqual(self.client.get("/", auth=("a".encode(), "gizli-ş".encode())).status_code, 200)
+    def test_login_session_and_logout(self):
+        self.client.cookies.clear()
+        self.assertEqual(
+            self.client.get("/", follow_redirects=False).headers["location"],
+            "/login",
+        )
+        self.assertEqual(self.client.get("/login").status_code, 200)
+        self.assertEqual(self.client.get("/api/status").status_code, 401)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"username": "operator", "password": "wrong-password"},
+            ).status_code,
+            401,
+        )
+
+        response = self.client.post(
+            "/api/auth/login",
+            json={"username": "OPERATOR", "password": "test-password-long-enough"},
+        )
+        self.assertEqual(response.status_code, 200)
+        cookie = response.headers["set-cookie"].lower()
+        self.assertIn("httponly", cookie)
+        self.assertIn("samesite=strict", cookie)
+        self.assertIn("content-security-policy", response.headers)
+        self.assertEqual(self.client.get("/").status_code, 200)
+
+        self.assertEqual(self.client.post("/api/auth/logout").status_code, 200)
+        self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 303)
 
     def test_second_analysis_is_rejected(self):
         self.assertTrue(web_app.runner.try_start())

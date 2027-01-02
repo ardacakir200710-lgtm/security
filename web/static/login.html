@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Giriş | Sentinel SOC</title>
+  <link rel="stylesheet" href="/static/login.css">
+  <script src="/static/login.js" defer></script>
+</head>
+<body>
+  <main class="login-card">
+    <div class="brand-mark" aria-hidden="true">S</div>
+    <p class="eyebrow">SECURITY OPERATIONS</p>
+    <h1>Sentinel SOC</h1>
+    <p class="subtitle">Devam etmek için hesabınızla giriş yapın.</p>
+    <form id="login-form" autocomplete="on">
+      <label for="username">Kullanıcı adı</label>
+      <input id="username" name="username" type="text" autocomplete="username"
+             minlength="3" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._-]{2,63}"
+             required autofocus>
+      <label for="password">Parola</label>
+      <input id="password" name="password" type="password"
+             autocomplete="current-password" maxlength="1024" required>
+      <p id="login-error" class="error" role="alert" aria-live="polite"></p>
+      <button id="submit" type="submit">Giriş yap</button>
+    </form>
+  </main>
+</body>
+</html>

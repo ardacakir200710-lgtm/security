@@ -23,6 +23,12 @@ MODEL_REGISTRY_FILE = DATA_DIR / "model_registry.json"
 TELEMETRY_DB_FILE = Path(os.environ.get(
     "SENTINEL_TELEMETRY_DB", DATA_DIR / "telemetry.sqlite3",
 )).expanduser()
+AUTH_DB_FILE = Path(os.environ.get(
+    "SENTINEL_AUTH_DB", DATA_DIR / "auth.sqlite3",
+)).expanduser()
+AUTH_SECRET_FILE = Path(os.environ.get(
+    "SENTINEL_AUTH_SECRET_FILE", DATA_DIR / ".auth_session_secret",
+)).expanduser()
 
 # Analiz edilecek kaynaklar: "panelde görünen ad": (log türü, dosya yolu).
 # Log türü, parser/parser.py içindeki PARSERS sözlüğünün anahtarıdır.
@@ -157,8 +163,20 @@ ALLOWED_HOSTS = [
     for host in os.environ.get("SENTINEL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
     if host.strip()
 ]
-# Tanımlanırsa panel HTTP Basic ile parola ister (kullanıcı adı serbesttir).
-PANEL_PASSWORD = os.environ.get("SENTINEL_PASSWORD", "")
+# Loopback geliştirme varsayılanı HTTP'ye izin verir; ağ bind'i TLS çerezi gerektirir.
+_loopback_hosts = {"127.0.0.1", "localhost", "::1", "[::1]"}
+_secure_cookie_default = (
+    HOST.strip().lower() not in _loopback_hosts
+    or any(host.lower() not in _loopback_hosts for host in ALLOWED_HOSTS)
+)
+_secure_cookie_setting = os.environ.get(
+    "SENTINEL_COOKIE_SECURE", "1" if _secure_cookie_default else "0",
+).strip().lower()
+if _secure_cookie_setting not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
+    raise ValueError("SENTINEL_COOKIE_SECURE true veya false olmalıdır")
+PANEL_COOKIE_SECURE = _secure_cookie_setting in {"1", "true", "yes", "on"}
+if _secure_cookie_default and not PANEL_COOKIE_SECURE:
+    raise ValueError("Non-loopback panel hosts require SENTINEL_COOKIE_SECURE=1")
 TELEMETRY_API_KEY_FILE = DATA_DIR / ".telemetry_api_key"
 
 

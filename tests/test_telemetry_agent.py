@@ -173,11 +173,27 @@ class LogTailerTests(unittest.TestCase):
         self.assertTrue(all(count <= MAX_REQUEST_RECORDS for count in record_counts))
         self.assertEqual(sum(record_counts), len(events))
 
+    def test_ingest_auth_uses_api_key_without_basic_password(self):
+        response = mock.MagicMock()
+        event = {"event_type": "heartbeat", "timestamp": "2027-01-02T00:00:00+00:00"}
+        client = IngestClient("http://127.0.0.1:8080", "test-key")
+        with mock.patch(
+            "agent.telemetry_agent.urllib.request.urlopen",
+            return_value=response,
+        ) as urlopen:
+            client.send([event])
+
+        headers = {
+            key.lower(): value
+            for key, value in urlopen.call_args.args[0].headers.items()
+        }
+        self.assertEqual(headers["x-api-key"], "test-key")
+        self.assertNotIn("authorization", headers)
+
     def test_idle_agent_sends_heartbeat_without_waiting_for_full_batch(self):
         args = argparse.Namespace(
             api_key="test-key",
             api_url="http://127.0.0.1:8080",
-            panel_password="",
             agent_id=None,
             simulate=False,
             log_tail=False,
@@ -203,7 +219,6 @@ class LogTailerTests(unittest.TestCase):
         args = argparse.Namespace(
             api_key="test-key",
             api_url="http://127.0.0.1:8080",
-            panel_password="",
             agent_id=None,
             simulate=False,
             log_tail=False,

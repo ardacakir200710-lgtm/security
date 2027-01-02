@@ -7,3 +7,5 @@ data/bans.json.*
 /data/.telemetry_api_key
 /data/live-logs/
 /data/telemetry.sqlite3*
+/data/auth.sqlite3*
+/data/.auth_session_secret

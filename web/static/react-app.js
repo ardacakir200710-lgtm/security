@@ -974,7 +974,18 @@
       h("button", {
         className: "theme-toggle",
         onClick: () => setTheme(theme === "dark" ? "light" : "dark"),
-      }, theme === "dark" ? "☀ Açık Tema" : "☾ Karanlık Tema"));
+      }, theme === "dark" ? "☀ Açık Tema" : "☾ Karanlık Tema"),
+      h("button", {
+        className: "theme-toggle logout-button",
+        onClick: async () => {
+          try {
+            await request("/api/auth/logout", { method: "POST" });
+            window.location.replace("/login");
+          } catch (error) {
+            window.alert(error.message);
+          }
+        },
+      }, "Çıkış"));
 
     let content;
     if (page === "overview") {

@@ -2,7 +2,6 @@
 """Small cross-platform Sentinel telemetry collector."""
 
 import argparse
-import base64
 import json
 import math
 import os
@@ -327,14 +326,13 @@ def build_simulated_events(metadata, now=None):
 
 
 class IngestClient:
-    def __init__(self, endpoint, api_key, *, panel_password="", attempts=3, timeout=5):
+    def __init__(self, endpoint, api_key, *, attempts=3, timeout=5):
         if attempts < 1:
             raise ValueError("Gönderim denemesi en az 1 olmalıdır")
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Gönderim zaman aşımı sonlu ve sıfırdan büyük olmalıdır")
         self.endpoint = endpoint.rstrip("/") + API_PATH
         self.api_key = api_key
-        self.panel_password = panel_password
         self.attempts = attempts
         self.timeout = timeout
 
@@ -372,9 +370,6 @@ class IngestClient:
             "Content-Type": "application/json",
             "X-API-Key": self.api_key,
         }
-        if self.panel_password:
-            credentials = base64.b64encode(f"agent:{self.panel_password}".encode("utf-8")).decode("ascii")
-            headers["Authorization"] = f"Basic {credentials}"
         for batch in batches:
             body = b"[" + b",".join(batch) + b"]"
             request = urllib.request.Request(
@@ -399,7 +394,6 @@ def make_argument_parser():
     parser = argparse.ArgumentParser(description="Sentinel SOC endpoint telemetry agent")
     parser.add_argument("--api-url", default="http://127.0.0.1:8080")
     parser.add_argument("--api-key", default=os.environ.get("SENTINEL_TELEMETRY_API_KEY", ""))
-    parser.add_argument("--panel-password", default=os.environ.get("SENTINEL_PASSWORD", ""))
     parser.add_argument("--agent-id")
     parser.add_argument("--log-tail", action="store_true", help="Log dosyalarını yeni satırlar için izle")
     parser.add_argument("--log-file", action="append", type=parse_log_file_spec, default=[], metavar="TYPE=PATH")
@@ -438,7 +432,7 @@ def run(args):
         raise SystemExit("Aralıklar sıfırdan büyük olmalıdır")
 
     metadata = agent_identity(args.agent_id)
-    client = IngestClient(args.api_url, args.api_key, panel_password=args.panel_password)
+    client = IngestClient(args.api_url, args.api_key)
     if args.simulate:
         client.send(build_simulated_events(metadata))
         print("Simülasyon telemetrisi gönderildi.")

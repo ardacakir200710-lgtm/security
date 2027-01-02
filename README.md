@@ -13,9 +13,11 @@ birleştiren React tabanlı yerel güvenlik operasyon paneli.
 
 ```
 pip install -r requirements.txt
+python -m web.auth add-user
 python main.py
 ```
 
+İlk komutla en az 12 karakterli parolaya sahip panel kullanıcısı oluşturun.
 Panel: http://127.0.0.1:8080. ML modeli ilk analizde eğitilip
 `data/models/log_anomaly.npz` dosyasına kaydedilir; loglar değişmedikçe sonraki
 analizler bu modeli kullanır. Dosya yalnızca sayı ve metin dizileri içerir;
@@ -225,13 +227,24 @@ dışında tutulur ve yalnızca yerel kullanıcı tarafından okunabilir. İster
 belirleyebilirsiniz.
 
 ```bash
+python3 -m web.auth add-user
 python3 main.py
 ```
 
+İlk çalıştırmadan önce `add-user` komutuyla operatör hesabı oluşturun. Komut
+kullanıcı adını terminalden, parolayı gizli prompt ile alır; web üzerinden kayıt
+kapalıdır. Hesap eklemek, parola değiştirmek ve kullanıcı silmek için sırasıyla
+`python3 -m web.auth add-user`, `python3 -m web.auth change-password` ve
+`python3 -m web.auth remove-user` komutlarını kullanın.
+
 İstemci anahtarı eksik/yanlışsa ingest endpoint'i `401` döndürür. Anahtarı
 URL'ye koymayın veya kaynak koda eklemeyin.
-İsteğe bağlı `SENTINEL_PASSWORD` panel parolası ayarlıysa ajan bu env değerini
-Basic Auth için de kullanır. Varsayılan backend yalnızca `127.0.0.1`'de dinler.
+Panel hesabı ve ajan API anahtarı birbirinden bağımsızdır. Kullanıcı adı veritabanında
+sunucu gizli anahtarıyla HMAC'lenir; parola her kullanıcıya özel salt ve scrypt ile
+özetlenir. Veritabanı ve gizli anahtar yerel `data/` altında, yalnızca kullanıcı
+okuyabilir izinlerle saklanır; yedek alırken ikisini birlikte koruyun. Tüm hesaplar
+panelde yönetici yetkisine sahiptir.
+Varsayılan backend yalnızca `127.0.0.1`'de dinler.
 `main.py` varsayılan `SENTINEL_LOG_MODE=simulated` modunda canlı log simülatörünü
 ve ajanı başlatır. Simülatör mevcut SSH, Apache, Linux, HDFS, Windows, Android ve
 BGL biçimlerinin yanında `auth.log` ve journald biçiminde satırları
@@ -328,13 +341,21 @@ Uzak makineden ajan bağlanacaksa backend'in bind adresi `SENTINEL_HOST`, portu
 `SENTINEL_PORT` ile ayarlanmalı ve istemcinin Host adı
 `SENTINEL_ALLOWED_HOSTS` listesine eklenmelidir. Varsayılanı değiştirmek,
 backend'i ağa açar: yalnızca özel/güvenilir ağda, firewall arkasında ve HTTPS
-reverse proxy üzerinden yapın; panel için ayrıca `SENTINEL_PASSWORD` kullanın.
+reverse proxy üzerinden yapın. Ağ arayüzüne bind edildiğinde oturum çerezi varsayılan
+olarak `Secure` olur; HTTPS reverse proxy kullanın ve gerekirse
+`SENTINEL_COOKIE_SECURE=1` ayarlayın.
 
 ## Güvenlik
 
 - Ban listesi yalnızca kayıttır; güvenlik duvarına kural eklemez.
 - Sunucu yalnızca `127.0.0.1` adresini dinler.
-- `SENTINEL_PASSWORD` ortam değişkeni tanımlanırsa panel parola ister. HTTP Basic
-  parolayı şifrelemez; paneli ağa açacaksanız önüne HTTPS koyun.
+- Panel oturumu 8 saat sonra biter; çerez `HttpOnly`, `SameSite=Strict` ve
+  ağ bind'inde `Secure` bayraklıdır. Çıkış, sunucu tarafındaki oturumu iptal eder.
+- Giriş hataları kullanıcı varlığını açıklamaz; her kaynak adres için 15 dakikada
+  5 başarısız denemeden sonra girişler geçici olarak sınırlandırılır.
+- Web arayüzünü ağa açarken HTTPS reverse proxy kullanın; HTTP üzerinden gönderilen
+  giriş bilgileri ağda korunmaz.
+- `SENTINEL_PASSWORD` Basic Auth ayarı kaldırıldı. Artık kullanıcı hesaplarını yerel
+  `python3 -m web.auth` komutuyla yönetin.
 - Farklı bir alan adıyla erişim için `SENTINEL_ALLOWED_HOSTS` değerini virgülle ayırarak girin.
 - Kalıcı model dosyası pickle içermeyen `.npz` biçimindedir; değiştirilmiş bir dosya kod çalıştıramaz.
