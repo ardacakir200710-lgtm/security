@@ -632,7 +632,7 @@
       h("strong", null, "Geçmiş davranışlar · 5 dakikalık aralıklar"),
       h("p", { className: "attempt-chart-caption" }, "X: zaman · Y: kayıt sayısı"),
       h("div", { className: "attempt-chart-scroll" },
-        h("div", { className: "attempt-chart-stage" },
+        h("div", { className: "attempt-chart-stage", onMouseLeave: () => setHoveredIndex(null) },
           h("svg", {
             className: "attempt-chart",
             viewBox: `0 0 ${width} ${height}`,
@@ -656,7 +656,6 @@
             h("g", {
               key: `point-${point.interval}`,
               onMouseEnter: () => setHoveredIndex(index),
-              onMouseLeave: () => setHoveredIndex(null),
             },
             h("circle", {
               className: "attempt-chart-hitarea",
@@ -813,7 +812,8 @@
           recommendation && h("div", null,
             h("strong", null, "Ban önerilme nedenleri"),
             h("ul", { className: "reason-list" },
-              recommendation.reasons.map((reason, index) => h("li", { key: index }, reason)))),
+              recommendation.reasons.map((reason, index) => h("li", { key: index }, reason))))),
+        h("div", { className: "drawer-actions" },
           h("button", {
             className: "button incident-action",
             type: "button",

@@ -409,6 +409,8 @@ tbody .empty-row:hover { background: none; }
 }
 .drawer {
   position: relative;
+  display: flex;
+  flex-direction: column;
   width: min(760px, 94vw);
   max-height: min(88vh, 860px);
   overflow: hidden;
@@ -424,11 +426,29 @@ tbody .empty-row:hover { background: none; }
 }
 .drawer::-webkit-scrollbar { display: none; }
 .drawer .report-details {
-  max-height: calc(88vh - 180px);
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   padding-right: 2px;
   scrollbar-width: none;
 }
+.drawer header { flex: 0 0 auto; }
+.drawer > .recommendation {
+  flex: 0 1 auto;
+  max-height: min(20vh, 180px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.drawer-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.drawer-actions .button { flex: 1 1 190px; min-width: 0; margin: 0; }
 .drawer .report-details::-webkit-scrollbar { display: none; }
 .drawer-backdrop.open .drawer {
   opacity: 1;
@@ -485,7 +505,7 @@ tbody .empty-row:hover { background: none; }
 .attempt-chart-point { fill: var(--amber); stroke: var(--surface); stroke-width: 2; }
 .attempt-chart-hitarea { fill: transparent; stroke: transparent; cursor: pointer; pointer-events: all; }
 .attempt-chart-hitarea:focus { outline: none; stroke: var(--cyan); stroke-width: 2; }
-.attempt-chart-tooltip { position: absolute; z-index: 2; width: min(270px, calc(100vw - 56px)); max-height: 120px; overflow: auto; padding: 9px 11px; color: var(--text); background: var(--surface-raised); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; pointer-events: none; transform: translateX(-50%); }
+.attempt-chart-tooltip { position: absolute; z-index: 2; width: min(270px, calc(100vw - 56px)); max-height: 120px; overflow: auto; padding: 9px 11px; color: var(--text); background: var(--surface-raised); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; overscroll-behavior: contain; pointer-events: auto; transform: translateX(-50%); }
 .attempt-chart-tooltip > div + div { margin-top: 4px; }
 .attempt-chart-tooltip strong { color: var(--cyan); }
 .attempt-chart text { fill: var(--muted); font-family: inherit; font-size: 10px; }
